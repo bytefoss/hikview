@@ -12,7 +12,12 @@ use std::time::Duration;
 
 enum Msg {
     Devices(Vec<Device>),
-    Cameras { ip: String, login: Login, save: bool, res: Result<Vec<Camera>, String> },
+    Cameras {
+        ip: String,
+        login: Login,
+        save: bool,
+        res: Result<Vec<Camera>, String>,
+    },
     Status(String),
     Error(String),
     NeedHevc(Req),
@@ -150,22 +155,45 @@ pub struct App {
 }
 
 fn col(list: &nwg::ListView, i: usize, w: i32, text: &str) {
-    list.insert_column(nwg::InsertListViewColumn { index: Some(i as i32), fmt: None, width: Some(w), text: Some(text.into()) });
+    list.insert_column(nwg::InsertListViewColumn {
+        index: Some(i as i32),
+        fmt: None,
+        width: Some(w),
+        text: Some(text.into()),
+    });
 }
 
 impl App {
     fn init(&self) {
         self.devices.set_headers_enabled(true);
-        for (i, (w, t)) in [(110, "IP"), (170, "Model"), (180, "Serial"), (70, "Channels")].iter().enumerate() {
+        for (i, (w, t)) in [
+            (110, "IP"),
+            (170, "Model"),
+            (180, "Serial"),
+            (70, "Channels"),
+        ]
+        .iter()
+        .enumerate()
+        {
             col(&self.devices, i, *w, t);
         }
         self.cameras.set_headers_enabled(true);
-        for (i, (w, t)) in [(50, "Ch"), (330, "Name"), (130, "Status")].iter().enumerate() {
+        for (i, (w, t)) in [(50, "Ch"), (330, "Name"), (130, "Status")]
+            .iter()
+            .enumerate()
+        {
             col(&self.cameras, i, *w, t);
         }
-        let state = |on| if on { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked };
+        let state = |on| {
+            if on {
+                nwg::CheckBoxState::Checked
+            } else {
+                nwg::CheckBoxState::Unchecked
+            }
+        };
         self.hd.set_check_state(state(settings::flag("hd", true)));
-        self.on_top.set_check_state(state(settings::flag("on_top", false)));
+        self.on_top
+            .set_check_state(state(settings::flag("on_top", false)));
         self.scan();
         // reopen the last device if its login was saved
         if let Some(ip) = settings::get("last_ip") {
@@ -174,14 +202,25 @@ impl App {
                 self.connect_btn.set_enabled(false);
                 self.spawn(move |send| {
                     let res = net::list_cameras(&ip, 80, &login);
-                    send(Msg::Cameras { ip, login, save: true, res });
+                    send(Msg::Cameras {
+                        ip,
+                        login,
+                        save: true,
+                        res,
+                    });
                 });
             }
         }
     }
 
     fn save_options(&self) {
-        let on = |c: &nwg::CheckBox| if c.check_state() == nwg::CheckBoxState::Checked { "1" } else { "0" };
+        let on = |c: &nwg::CheckBox| {
+            if c.check_state() == nwg::CheckBoxState::Checked {
+                "1"
+            } else {
+                "0"
+            }
+        };
         settings::set("hd", on(&self.hd));
         settings::set("on_top", on(&self.on_top));
     }
@@ -212,13 +251,21 @@ impl App {
     }
 
     fn device_picked(&self) {
-        if let Some(d) = self.devices.selected_item().and_then(|i| self.found.borrow().get(i).cloned()) {
+        if let Some(d) = self
+            .devices
+            .selected_item()
+            .and_then(|i| self.found.borrow().get(i).cloned())
+        {
             self.ip.set_text(&d.ip);
         }
     }
 
     fn port_for(&self, ip: &str) -> u16 {
-        self.found.borrow().iter().find(|d| d.ip == ip).map_or(80, |d| d.http_port)
+        self.found
+            .borrow()
+            .iter()
+            .find(|d| d.ip == ip)
+            .map_or(80, |d| d.http_port)
     }
 
     fn connect(&self) {
@@ -228,8 +275,15 @@ impl App {
             return;
         }
         let saved = store::load(&ip);
-        self.save.set_check_state(if saved.is_some() { nwg::CheckBoxState::Checked } else { nwg::CheckBoxState::Unchecked });
-        let l = saved.unwrap_or_else(|| Login { user: "admin".into(), ..Default::default() });
+        self.save.set_check_state(if saved.is_some() {
+            nwg::CheckBoxState::Checked
+        } else {
+            nwg::CheckBoxState::Unchecked
+        });
+        let l = saved.unwrap_or_else(|| Login {
+            user: "admin".into(),
+            ..Default::default()
+        });
         self.user.set_text(&l.user);
         self.pass.set_text(&l.pass);
         self.code.set_text(&l.code);
@@ -258,7 +312,11 @@ impl App {
 
     fn login_ok(&self) {
         let ip = self.ip.text().trim().to_string();
-        let login = Login { user: self.user.text().trim().into(), pass: self.pass.text(), code: self.code.text().trim().into() };
+        let login = Login {
+            user: self.user.text().trim().into(),
+            pass: self.pass.text(),
+            code: self.code.text().trim().into(),
+        };
         let save = self.save.check_state() == nwg::CheckBoxState::Checked;
         self.close_login();
         self.connect_btn.set_enabled(false);
@@ -266,7 +324,12 @@ impl App {
         let port = self.port_for(&ip);
         self.spawn(move |send| {
             let res = net::list_cameras(&ip, port, &login);
-            send(Msg::Cameras { ip, login, save, res });
+            send(Msg::Cameras {
+                ip,
+                login,
+                save,
+                res,
+            });
         });
     }
 
@@ -278,29 +341,46 @@ impl App {
                     self.scan_btn.set_enabled(true);
                     self.devices.clear();
                     for d in &list {
-                        self.devices.insert_items_row(None, &[d.ip.as_str(), &d.model, &d.serial, &d.channels.to_string()]);
+                        self.devices.insert_items_row(
+                            None,
+                            &[d.ip.as_str(), &d.model, &d.serial, &d.channels.to_string()],
+                        );
                     }
-                    self.set_status(&match list.len() {
+                    // don't overwrite the camera list's status when the last device already reconnected
+                    if self.session.borrow().is_none() {
+                        self.set_status(&match list.len() {
                         0 => "No Hikvision devices answered. Type the IP address and click Connect.".to_string(),
                         n => format!("Found {n} device(s). Select one and click Connect."),
                     });
+                    }
                     if list.len() == 1 && self.ip.text().is_empty() {
                         self.ip.set_text(&list[0].ip);
                     }
                     *self.found.borrow_mut() = list;
                 }
-                Msg::Cameras { ip, login, save, res } => {
+                Msg::Cameras {
+                    ip,
+                    login,
+                    save,
+                    res,
+                } => {
                     self.connect_btn.set_enabled(true);
                     match res {
                         Ok(cams) => {
                             if let Err(e) = store::store(&ip, &login, save) {
                                 self.set_status(&format!("Could not save the login: {e}"));
                             } else {
-                                self.set_status(&format!("{ip}: {} camera(s). Select one and click Play.", cams.len()));
+                                self.set_status(&format!(
+                                    "{ip}: {} camera(s). Select one and click Play.",
+                                    cams.len()
+                                ));
                             }
                             self.cameras.clear();
                             for c in &cams {
-                                self.cameras.insert_items_row(None, &[c.ch.to_string().as_str(), &c.name, &c.status]);
+                                self.cameras.insert_items_row(
+                                    None,
+                                    &[c.ch.to_string().as_str(), &c.name, &c.status],
+                                );
                             }
                             if !cams.is_empty() {
                                 self.cameras.select_item(0, true);
@@ -340,7 +420,11 @@ impl App {
             self.set_status("Connect to a device first.");
             return;
         };
-        let Some(cam) = self.cameras.selected_item().and_then(|i| self.cams.borrow().get(i).cloned()) else {
+        let Some(cam) = self
+            .cameras
+            .selected_item()
+            .and_then(|i| self.cams.borrow().get(i).cloned())
+        else {
             self.set_status("Select a camera first.");
             return;
         };
@@ -359,7 +443,15 @@ impl App {
     /// Plays `r` on a worker thread; with `switch`, first sets that stream to H.264 on the device.
     fn start(&self, r: Req, switch: bool) {
         let port = self.port_for(&r.ip);
-        self.set_status(&format!("{} {}…", if switch { "Switching to H.264 and opening" } else { "Opening" }, r.title));
+        self.set_status(&format!(
+            "{} {}…",
+            if switch {
+                "Switching to H.264 and opening"
+            } else {
+                "Opening"
+            },
+            r.title
+        ));
         self.spawn(move |send| {
             if switch {
                 let stream = r.ch * 100 + if r.sub { 2 } else { 1 };
@@ -397,7 +489,9 @@ impl App {
         match nwg::modal_message(&self.window, &p) {
             nwg::MessageChoice::Yes => self.start(r, true),
             nwg::MessageChoice::No => {
-                let _ = std::process::Command::new("explorer.exe").arg(HEVC_STORE).spawn();
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(HEVC_STORE)
+                    .spawn();
                 self.set_status("Install HEVC Video Extensions, then click Play again.");
             }
             _ => self.set_status(&format!("{}: not played (H.265).", r.title)),
@@ -408,6 +502,7 @@ impl App {
 pub fn run() {
     nwg::init().expect("could not start the Windows UI");
     let _ = nwg::Font::set_global_family("Segoe UI");
-    let _app = <App as nwg::NativeUi<_>>::build_ui(App::default()).expect("could not build the window");
+    let _app =
+        <App as nwg::NativeUi<_>>::build_ui(App::default()).expect("could not build the window");
     nwg::dispatch_thread_events();
 }
