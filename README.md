@@ -8,6 +8,14 @@ audio. It's built to stay out of the way: a ~450 KB exe with video decoded and s
 > Not affiliated with or endorsed by Hikvision. "Hikvision" is a trademark of its owner
 > and is used here only to say which devices this tool works with.
 
+## Screenshots
+
+| Find devices and cameras | Live view (title shows codec and stream) |
+|---|---|
+| ![HikView main window](docs/main-window.png) | ![HikView video window](docs/video-window.png) |
+
+<sub>Addresses, serial number and the camera picture are blurred for privacy.</sub>
+
 ## Features
 
 - **Finds devices** with Hikvision's SADP discovery (multicast, same subnet). You can also type an IP.
