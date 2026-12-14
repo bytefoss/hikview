@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <title>HikView (16–32 px cut)</title>
+  <rect width="256" height="256" rx="48" fill="#FFFFFF"/>
+  <g transform="translate(128 128) scale(0.9) translate(-128 -128)">
+    <!-- heavier ring (outer r112, inner r80) and wider gap so nothing closes up at 16 px -->
+    <path fill="#6D6E71" fill-rule="evenodd" d="M128 16a112 112 0 1 0 0.01 0zM128 48a80 80 0 1 1-0.01 0z"/>
+    <!-- iris r52 with a 90° sweep: big enough to survive 16 px -->
+    <path fill="#D7171F" d="M128 128V76A52 52 0 1 0 180 128Z"/>
+  </g>
+</svg>

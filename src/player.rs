@@ -1,0 +1,465 @@
+//! One camera: RTSP session -> depacketize/decrypt -> GPU window (or ffplay fallback) + audio.
+
+use crate::aac::Aac;
+use crate::audio::Audio;
+use crate::settings;
+use crate::depack::{self, Depack};
+use crate::net::{self, Login, Rtsp};
+use crate::video::{self, Video};
+use std::io::{ErrorKind, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::Threading::GetCurrentProcess;
+
+/// H.265 with neither Windows' HEVC decoder nor ffplay: the GUI offers fixes.
+pub const ERR_NO_HEVC: &str = "This camera sends H.265, which this PC can't decode.";
+
+#[derive(Clone)]
+pub struct Req {
+    pub ip: String,
+    pub ch: u32,
+    pub sub: bool,
+    pub audio: bool,
+    pub on_top: bool,
+    pub login: Login,
+    pub title: String,
+}
+
+/// Appends to %APPDATA%\HikView\hikview.log (or the file HIKVIEW_LOG names).
+pub fn log(msg: &str) {
+    let path = std::env::var_os("HIKVIEW_LOG").map(PathBuf::from).or_else(|| {
+        let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("HikView");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join("hikview.log"))
+    });
+    let Some(path) = path else { return };
+    if std::fs::metadata(&path).map_or(false, |m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(&path); // keep it small
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Puts this process in a job that kills child processes (ffplay fallbacks) when HikView exits.
+pub fn init_job() {
+    unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else { return };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let _ = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            size_of_val(&info) as u32,
+        );
+        let _ = AssignProcessToJobObject(job, GetCurrentProcess());
+        // the handle stays open for the life of the process on purpose
+    }
+}
+
+fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+// ───────────────────────────── output: native window or ffplay ─────────────────────────────
+
+enum Sink {
+    Native(HWND, Video),
+    Ffplay(Child),
+}
+
+impl Sink {
+    fn alive(&mut self) -> bool {
+        match self {
+            Sink::Native(h, _) => video::pump(*h),
+            Sink::Ffplay(c) => matches!(c.try_wait(), Ok(None)),
+        }
+    }
+
+    fn video(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Sink::Native(_, v) => v.decode(data),
+            Sink::Ffplay(c) => c.stdin.as_mut().unwrap().write_all(data).map_err(|_| "player closed".into()),
+        }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        match self {
+            Sink::Native(h, _) => video::close_window(*h),
+            Sink::Ffplay(c) => {
+                let _ = c.kill();
+            }
+        }
+    }
+}
+
+/// ffplay.exe next to hikview.exe, else on PATH.
+pub fn ffplay_path() -> Option<PathBuf> {
+    let local = std::env::current_exe().ok()?.with_file_name("ffplay.exe");
+    if local.exists() {
+        return Some(local);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("ffplay.exe")).find(|p| p.exists())
+}
+
+fn fallback(h265: bool, title: &str, on_top: bool, size: (i32, i32), pos: Option<RECT>, why: &str) -> Result<Sink, String> {
+    let Some(exe) = ffplay_path() else {
+        if h265 {
+            return Err(ERR_NO_HEVC.into());
+        }
+        return Err(format!("Windows can't play this H.264 stream ({why}). Put ffplay.exe next to hikview.exe to play it with FFmpeg instead."));
+    };
+    log(&format!("{title}: falling back to ffplay ({why})"));
+    // same window size/place as the native window; otherwise ffplay opens at the video's own size,
+    // which for HD can be larger than the screen (title bar off-screen)
+    let (w, h, left, top) = match pos {
+        Some(p) => ((p.right - p.left - 16).max(160), (p.bottom - p.top - 39).max(120), Some(p.left + 8), Some(p.top + 31)),
+        None => (size.0, size.1, None, None),
+    };
+    let geo: Vec<String> = [("-x", Some(w)), ("-y", Some(h)), ("-left", left), ("-top", top)]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| [k.to_string(), v.to_string()]))
+        .flatten()
+        .collect();
+    let ff_title = format!("{title} (ffplay)");
+    let mut args = vec!["-hide_banner", "-loglevel", "quiet", "-fflags", "nobuffer", "-flags", "low_delay", "-framedrop", "-autoexit", "-window_title", &ff_title];
+    args.extend(geo.iter().map(String::as_str));
+    if on_top {
+        args.push("-alwaysontop");
+    }
+    // -framerate 60: raw streams carry no timestamps; a high nominal rate shows each frame on arrival
+    args.extend(["-f", if h265 { "hevc" } else { "h264" }, "-framerate", "60", "-i", "pipe:0"]);
+    Command::new(exe)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000 | 0x0000_4000) // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        .spawn()
+        .map(Sink::Ffplay)
+        .map_err(|e| format!("could not start ffplay: {e}"))
+}
+
+fn open_sink(h265: bool, title: &str, size: (i32, i32), on_top: bool, pos: Option<RECT>) -> Result<Sink, String> {
+    let why = if video::find_decoder(h265).is_none() {
+        "no Windows decoder installed".to_string()
+    } else {
+        let hwnd = video::create_window(title, size.0, size.1, on_top, pos)?;
+        match Video::new(hwnd, h265) {
+            Ok(v) => return Ok(Sink::Native(hwnd, v)),
+            Err(e) => {
+                video::close_window(hwnd);
+                e
+            }
+        }
+    };
+    fallback(h265, title, on_top, size, pos, &why)
+}
+
+// ───────────────────────────── a camera session ─────────────────────────────
+
+/// Why a session ended: `retry` for network trouble worth reconnecting after.
+struct Fail {
+    msg: String,
+    retry: bool,
+}
+
+fn retry(msg: impl Into<String>) -> Fail {
+    let msg = msg.into();
+    // a refused login won't fix itself; anything else on the wire might
+    let retry = msg != net::ERR_BAD_LOGIN;
+    Fail { msg, retry }
+}
+
+fn fatal(msg: impl Into<String>) -> Fail {
+    Fail { msg: msg.into(), retry: false }
+}
+
+enum AudioIn {
+    G711 { alaw: bool, rate: u32 },
+    Aac(Aac),
+}
+
+fn win_key(r: &Req) -> String {
+    format!("win.{}.{}.{}", r.ip, r.ch, if r.sub { "sub" } else { "hd" })
+}
+
+/// Plays one camera until its window is closed. Reconnects on its own when the network or
+/// device drops; `note` reports non-fatal problems (e.g. no audio).
+pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
+    com_init();
+    video::mf_startup();
+    let mut out: Option<(Sink, bool)> = None; // the window (or ffplay) and its codec, kept across reconnects
+    let mut rect = settings::get(&win_key(r)).and_then(|v| {
+        let n: Vec<i32> = v.split(' ').filter_map(|x| x.parse().ok()).collect();
+        (n.len() == 4).then(|| RECT { left: n[0], top: n[1], right: n[2], bottom: n[3] })
+    });
+    let (mut wait, mut first) = (2, true);
+    let result = loop {
+        let started = Instant::now();
+        let res = session(r, &mut out, &mut rect, first, note);
+        first = false;
+        let f = match res {
+            Ok(()) => break Ok(()),
+            Err(f) => f,
+        };
+        let Some((sink, _)) = out.as_mut() else { break Err(f.msg) }; // never got going: just report
+        if !f.retry {
+            break Err(f.msg);
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            wait = 2; // it had been running fine: start the backoff over
+        }
+        log(&format!("{}: {}; reconnecting in {wait} s", r.title, f.msg));
+        if let Sink::Native(h, _) = sink {
+            video::set_title(*h, &format!("{} - reconnecting…", r.title));
+        }
+        let until = Instant::now() + Duration::from_secs(wait);
+        let mut closed = false;
+        while Instant::now() < until {
+            if !sink.alive() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if closed {
+            break Ok(());
+        }
+        wait = (wait * 2).min(30);
+    };
+    if let Some(p) = rect {
+        settings::set(&win_key(r), &format!("{} {} {} {}", p.left, p.top, p.right, p.bottom));
+    }
+    result
+}
+
+fn session(r: &Req, out: &mut Option<(Sink, bool)>, rect: &mut Option<RECT>, first: bool, note: &dyn Fn(String)) -> Result<(), Fail> {
+    let path = format!("/Streaming/Channels/{}", r.ch * 100 + if r.sub { 2 } else { 1 });
+    let mut s = Rtsp::connect(&r.ip, &path, &r.login).map_err(retry)?;
+    let base = s.base.clone();
+    s.request("OPTIONS", &base, &[]).map_err(retry)?;
+    let d = s.request("DESCRIBE", &base, &["Accept: application/sdp"]).map_err(retry)?;
+    let (v, a) = net::parse_sdp(&String::from_utf8_lossy(&d.body), &base);
+    let v = v.filter(|v| !v.control.is_empty()).ok_or_else(|| fatal("no video on this channel"))?;
+    let h265 = match v.codec.as_str() {
+        "H264" => false,
+        "H265" => true,
+        c => return Err(fatal(format!("video codec {c} is not supported"))),
+    };
+    let setup = s.request("SETUP", &v.control, &["Transport: RTP/AVP/TCP;unicast;interleaved=0-1"]).map_err(retry)?;
+    s.session = setup.get("Session").unwrap_or("").split(';').next().unwrap_or("").trim().to_string();
+
+    let mut ain = None;
+    if r.audio {
+        let say = |m: String| {
+            if first {
+                note(format!("{}: {m}", r.title))
+            }
+        };
+        match &a {
+            Some(a) if !a.control.is_empty() && matches!(a.codec.as_str(), "PCMU" | "PCMA" | "MPEG4-GENERIC") => {
+                let dec = if a.codec == "MPEG4-GENERIC" {
+                    Aac::new(a).map(AudioIn::Aac)
+                } else {
+                    Ok(AudioIn::G711 { alaw: a.codec == "PCMA", rate: a.rate.max(8000) })
+                };
+                match dec.and_then(|d| s.request("SETUP", &a.control, &["Transport: RTP/AVP/TCP;unicast;interleaved=2-3"]).map(|_| d)) {
+                    Ok(d) => ain = Some(d),
+                    Err(e) => say(format!("no audio ({e})")),
+                }
+            }
+            Some(a) if !a.control.is_empty() => say(format!("audio codec {} is not supported; set the camera's audio to G.711 or AAC.", a.codec)),
+            _ => say("this channel has no audio (enable it in the camera's video settings).".into()),
+        }
+    }
+    s.request("PLAY", &base, &[]).map_err(retry)?;
+
+    // e.g. "101 - 192.168.1.64 · H.264 · HD"
+    let shown = format!("{} · {} · {}", r.title, if h265 { "H.265" } else { "H.264" }, if r.sub { "SD" } else { "HD" });
+    if out.as_ref().is_some_and(|(_, c)| *c != h265) {
+        *out = None; // codec changed on the device: new decoder/window
+    }
+    if out.is_none() {
+        let size = if r.sub { (800, 450) } else { (1280, 720) };
+        *out = Some((open_sink(h265, &shown, size, r.on_top, *rect).map_err(fatal)?, h265));
+    }
+    let (sink, _) = out.as_mut().unwrap();
+    if let Sink::Native(h, _) = sink {
+        video::set_title(*h, &shown);
+    }
+
+    let mut dp = Depack::new(h265, &r.login.code);
+    let mut acc = std::mem::take(&mut s.buf);
+    let mut tmp = vec![0u8; 64 * 1024];
+    let (mut vbuf, mut pcm) = (Vec::new(), Vec::<i16>::new());
+    let mut speaker: Option<Audio> = None; // opened on the first samples, when the real rate is known
+    s.sock.set_read_timeout(Some(Duration::from_millis(30))).ok(); // short, so the window stays responsive
+    let (mut last_data, mut last_ping, mut last_rect) = (Instant::now(), Instant::now(), Instant::now());
+    let mut switched = false;
+
+    let result = loop {
+        if !sink.alive() {
+            break Ok(()); // window closed
+        }
+        if last_rect.elapsed() > Duration::from_secs(1) {
+            if let Sink::Native(h, _) = sink {
+                *rect = video::normal_rect(*h).or(*rect);
+            }
+            last_rect = Instant::now();
+        }
+        // interleaved frames: '$' channel len16 payload
+        let mut i = 0;
+        while i + 4 <= acc.len() {
+            if acc[i] != b'$' {
+                i += 1; // resync (also skips keepalive replies)
+                continue;
+            }
+            let len = u16::from_be_bytes([acc[i + 2], acc[i + 3]]) as usize;
+            if i + 4 + len > acc.len() {
+                break;
+            }
+            let ch = acc[i + 1];
+            let pkt = &mut acc[i + 4..i + 4 + len];
+            i += 4 + len;
+            let Some((range, enc)) = depack::parse_rtp(pkt) else { continue };
+            let payload = &mut pkt[range];
+            match ch {
+                0 => {
+                    vbuf.clear();
+                    dp.feed(&mut vbuf, payload, enc);
+                    if dp.err.is_some() {
+                        break;
+                    }
+                    if vbuf.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = sink.video(&vbuf) {
+                        if !sink.alive() {
+                            break; // the user closed ffplay between checks
+                        }
+                        // GPU path failed mid-stream: hand over to ffplay once
+                        if switched || !matches!(sink, Sink::Native(..)) {
+                            return Err(fatal(e));
+                        }
+                        switched = true;
+                        let size = if r.sub { (800, 450) } else { (1280, 720) };
+                        *sink = fallback(h265, &shown, r.on_top, size, *rect, &e).map_err(fatal)?;
+                    }
+                }
+                2 => {
+                    pcm.clear();
+                    let rate = match ain.as_mut() {
+                        Some(AudioIn::G711 { alaw, rate }) => {
+                            pcm.extend(payload.iter().map(|&b| if *alaw { depack::alaw(b) } else { depack::ulaw(b) }));
+                            *rate
+                        }
+                        Some(AudioIn::Aac(dec)) => {
+                            dec.feed(payload, &mut pcm);
+                            dec.rate
+                        }
+                        None => continue,
+                    };
+                    if pcm.is_empty() {
+                        continue;
+                    }
+                    if speaker.is_none() {
+                        match Audio::new(rate) {
+                            Ok(a) => speaker = Some(a),
+                            Err(e) => {
+                                note(format!("{}: no audio ({e})", r.title));
+                                ain = None;
+                                continue;
+                            }
+                        }
+                    }
+                    speaker.as_ref().unwrap().play(&pcm);
+                }
+                _ => {}
+            }
+        }
+        acc.drain(..i);
+        if let Some(e) = dp.err {
+            break Err(fatal(e));
+        }
+        if last_ping.elapsed() > Duration::from_secs(25) {
+            let _ = s.send("GET_PARAMETER", &base, &[]); // keeps the RTSP session from timing out
+            last_ping = Instant::now();
+        }
+        match s.sock.read(&mut tmp) {
+            Ok(0) => break Err(retry("the camera closed the stream")),
+            Ok(n) => {
+                acc.extend_from_slice(&tmp[..n]);
+                last_data = Instant::now();
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if last_data.elapsed() > Duration::from_secs(10) {
+                    break Err(retry("no data for 10 s"));
+                }
+            }
+            Err(e) => break Err(retry(format!("connection lost: {e}"))),
+        }
+    };
+    let _ = s.send("TEARDOWN", &base, &[]);
+    log(&format!("{}: {path} {} calibrated={} key={}", r.title, v.codec, dp.calibrated(), dp.key_info()));
+    if !dp.calibrated() {
+        log(&format!("  first NALs:\n  {}", dp.trace.join("\n  ")));
+    }
+    if let Sink::Native(_, v) = sink {
+        log(&format!("{}: {} frames shown on the GPU so far", r.title, v.frames));
+    }
+    result
+}
+
+/// Developer check: plays a raw .h264/.h265 file through the same output path.
+pub fn play_file(path: &str) -> Result<String, String> {
+    com_init();
+    video::mf_startup();
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let h265 = path.ends_with(".h265") || path.ends_with(".hevc");
+    let mut sink = open_sink(h265, "HikView test", (800, 450), false, None)?;
+    let mut nals = 0;
+    for nal in split_annexb(&data) {
+        if !sink.alive() {
+            break;
+        }
+        sink.video(nal)?;
+        nals += 1;
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    sink.alive();
+    Ok(match &sink {
+        Sink::Native(_, v) => format!("native GPU path: {nals} NAL units fed, {} frames shown", v.frames),
+        Sink::Ffplay(_) => format!("ffplay fallback: {nals} NAL units fed"),
+    })
+}
+
+/// Splits an Annex-B byte stream into NAL units, each keeping its start code.
+pub fn split_annexb(d: &[u8]) -> Vec<&[u8]> {
+    let starts: Vec<usize> = (0..d.len().saturating_sub(3))
+        .filter(|&i| d[i] == 0 && d[i + 1] == 0 && (d[i + 2] == 1 || (d[i + 2] == 0 && d.get(i + 3) == Some(&1))))
+        .filter(|&i| i == 0 || d[i - 1] != 0)
+        .collect();
+    starts.iter().enumerate().map(|(k, &s)| &d[s..starts.get(k + 1).copied().unwrap_or(d.len())]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn split_annexb_keeps_start_codes() {
+        let d = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
+        let n = super::split_annexb(&d);
+        assert_eq!(n, vec![&d[0..6], &d[6..11], &d[11..]]);
+    }
+}

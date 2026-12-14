@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- lens ring (outer r108, inner r84) -->
+  <path fill-rule="evenodd" d="M128 20a108 108 0 1 0 0.01 0zM128 44a84 84 0 1 1-0.01 0z"/>
+  <!-- iris: disc r60 with a 60° sweep cut from 12 to 2 o'clock -->
+  <path d="M128 128V68A60 60 0 1 0 179.96 98Z"/>
+</svg>
