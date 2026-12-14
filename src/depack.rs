@@ -21,7 +21,10 @@ pub fn key_candidates(code: &str) -> Vec<Aes128> {
     let n = code.len().min(16);
     pad[..n].copy_from_slice(&code.as_bytes()[..n]);
     let md5: [u8; 16] = Md5::digest(code.as_bytes()).into();
-    vec![Aes128::new_from_slice(&md5).unwrap(), Aes128::new_from_slice(&pad).unwrap()]
+    vec![
+        Aes128::new_from_slice(&md5).unwrap(),
+        Aes128::new_from_slice(&pad).unwrap(),
+    ]
 }
 
 /// AES-128-ECB in place over the first ENC_MAX bytes from `start` (whole blocks only).
@@ -39,13 +42,19 @@ pub fn decrypt(k: &Aes128, data: &mut [u8], start: usize) {
 /// decryption from a wrong one.
 pub fn valid_param_set(n: &[u8], h265: bool) -> bool {
     if h265 {
-        return n.len() >= 6 && (n[0] >> 1) & 0x3F == 32 && n[2] & 0x0C == 0x0C && n[4] == 0xFF && n[5] == 0xFF;
+        return n.len() >= 6
+            && (n[0] >> 1) & 0x3F == 32
+            && n[2] & 0x0C == 0x0C
+            && n[4] == 0xFF
+            && n[5] == 0xFF;
     }
     if n.len() < 4 || n[0] & 0x1F != 7 {
         return false;
     }
-    matches!(n[1], 66 | 77 | 88 | 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135)
-        && n[2] & 0x03 == 0
+    matches!(
+        n[1],
+        66 | 77 | 88 | 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) && n[2] & 0x03 == 0
 }
 
 /// Where the payload sits in an RTP packet, and whether the header-extension bit is set
@@ -77,7 +86,7 @@ pub struct Depack {
     key: Option<usize>, // chosen by calibrate; None = plaintext
     start: usize,       // where the encrypted region begins in a NAL
     all: bool,          // decrypt every NAL, not only RTP-extension-flagged ones
-    strip: bool,        // the encrypted block holds the whole original NAL, header included (seen on H.264)
+    strip: bool, // the encrypted block holds the whole original NAL, header included (seen on H.264)
     ready: bool,
     deadline: Option<Instant>,
     pub err: Option<&'static str>,
@@ -90,13 +99,23 @@ pub struct Depack {
 
 impl Depack {
     pub fn new(h265: bool, code: &str) -> Self {
-        Depack { h265, keys: key_candidates(code), ..Default::default() }
+        Depack {
+            h265,
+            keys: key_candidates(code),
+            ..Default::default()
+        }
     }
 
     pub fn key_info(&self) -> String {
         match self.key {
             None => "none".into(),
-            Some(k) => format!("{} start={} strip={} all={}", ["md5", "pad"][k], self.start, self.strip, self.all),
+            Some(k) => format!(
+                "{} start={} strip={} all={}",
+                ["md5", "pad"][k],
+                self.start,
+                self.strip,
+                self.all
+            ),
         }
     }
 
@@ -112,8 +131,16 @@ impl Depack {
     /// start that make it valid (these differ between Hikvision firmwares).
     fn calibrate(&mut self, nal: &[u8], enc: bool) -> bool {
         if self.trace.len() < 40 {
-            let t = if self.h265 { (nal[0] >> 1) & 0x3F } else { nal[0] & 0x1F };
-            self.trace.push(format!("type={t} len={} enc={enc} {:02x?}", nal.len(), &nal[..nal.len().min(12)]));
+            let t = if self.h265 {
+                (nal[0] >> 1) & 0x3F
+            } else {
+                nal[0] & 0x1F
+            };
+            self.trace.push(format!(
+                "type={t} len={} enc={enc} {:02x?}",
+                nal.len(),
+                &nal[..nal.len().min(12)]
+            ));
         }
         if valid_param_set(nal, self.h265) {
             // plaintext stream, or parameter sets left in the clear
@@ -131,15 +158,22 @@ impl Depack {
                 t.copy_from_slice(nal);
                 decrypt(&self.keys[k], &mut t, start);
                 if valid_param_set(if strip { &t[h..] } else { &t }, self.h265) {
-                    (self.key, self.start, self.strip, self.all, self.ready) = (Some(k), start, strip, !enc, true);
+                    (self.key, self.start, self.strip, self.all, self.ready) =
+                        (Some(k), start, strip, !enc, true);
                     return true;
                 }
             }
         }
         // a few GOPs: every keyframe repeats the parameter sets
-        let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(12));
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(12));
         if Instant::now() > deadline {
-            self.err = Some(if self.keys.is_empty() { ERR_NEED_CODE } else { ERR_WRONG_CODE });
+            self.err = Some(if self.keys.is_empty() {
+                ERR_NEED_CODE
+            } else {
+                ERR_WRONG_CODE
+            });
         }
         false
     }
@@ -255,8 +289,8 @@ mod tests {
 
     // a real HEVC VPS
     const VPS: [u8; 24] = [
-        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
-        0x00, 0x5d, 0x95, 0x98, 0x09,
+        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+        0x03, 0x00, 0x00, 0x03, 0x00, 0x5d, 0x95, 0x98, 0x09,
     ];
 
     fn encrypt(k: &Aes128, d: &[u8], start: usize) -> Vec<u8> {
@@ -291,7 +325,10 @@ mod tests {
     #[test]
     fn h264_encrypted_whole_nal_with_extra_header() {
         // Layout seen on an iDS-7104HQHI-M1/S in H.264: [hdr] + AES(original NAL incl. its header) + clear rest
-        let sps = [0x67, 0x64, 0x00, 0x29, 0xac, 0x1b, 0x1a, 0x80, 0x78, 0x02, 0x26, 0x84, 0x00, 0x00, 0x2e, 0xe0, 0x00, 0x05, 0x7e, 0x40, 0x10];
+        let sps = [
+            0x67, 0x64, 0x00, 0x29, 0xac, 0x1b, 0x1a, 0x80, 0x78, 0x02, 0x26, 0x84, 0x00, 0x00,
+            0x2e, 0xe0, 0x00, 0x05, 0x7e, 0x40, 0x10,
+        ];
         let mut idr = vec![0x65, 0x88, 0x84];
         idr.extend([7u8; 40]);
         let mut pad = [0u8; 16];
@@ -303,7 +340,14 @@ mod tests {
         d.feed(&mut out, &mut wire(&sps), true);
         d.feed(&mut out, &mut [0x68, 0xee, 0x3c, 0xb0], false);
         d.feed(&mut out, &mut wire(&idr), true);
-        let want = [&[0, 0, 0, 1][..], &sps, &[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0xb0], &[0, 0, 0, 1], &idr].concat();
+        let want = [
+            &[0, 0, 0, 1][..],
+            &sps,
+            &[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0xb0],
+            &[0, 0, 0, 1],
+            &idr,
+        ]
+        .concat();
         assert_eq!(out, want);
     }
 

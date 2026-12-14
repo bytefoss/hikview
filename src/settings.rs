@@ -3,12 +3,21 @@
 use std::path::PathBuf;
 
 fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("HikView").join("settings.txt"))
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("HikView")
+            .join("settings.txt"),
+    )
 }
 
 fn all() -> Vec<(String, String)> {
-    let text = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    let text = path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 pub fn get(key: &str) -> Option<String> {
@@ -20,7 +29,12 @@ pub fn set(key: &str, value: &str) {
     let mut kv: Vec<_> = all().into_iter().filter(|(k, _)| k != key).collect();
     kv.push((key.into(), value.replace(['\r', '\n'], " ")));
     let _ = std::fs::create_dir_all(p.parent().unwrap());
-    let _ = std::fs::write(p, kv.iter().map(|(k, v)| format!("{k}={v}\n")).collect::<String>());
+    let _ = std::fs::write(
+        p,
+        kv.iter()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect::<String>(),
+    );
 }
 
 pub fn flag(key: &str, default: bool) -> bool {

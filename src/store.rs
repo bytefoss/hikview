@@ -10,20 +10,41 @@ use windows::Win32::Security::Cryptography::{
 };
 
 fn path() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("HikView").join("logins.txt")
+    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default())
+        .join("HikView")
+        .join("logins.txt")
 }
 
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     if data.is_empty() {
         return Some(vec![]);
     }
-    let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
     let mut out = CRYPT_INTEGER_BLOB::default();
     unsafe {
         let r = if protect {
-            CryptProtectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            CryptProtectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
         } else {
-            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            CryptUnprotectData(
+                &input,
+                None,
+                None,
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
         };
         r.ok()?;
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
@@ -37,11 +58,17 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len() / 2).filter_map(|i| u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+    (0..s.len() / 2)
+        .filter_map(|i| u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect()
 }
 
 fn lines() -> Vec<String> {
-    std::fs::read_to_string(path()).unwrap_or_default().lines().map(String::from).collect()
+    std::fs::read_to_string(path())
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
 }
 
 /// The saved login for `ip`, if any.
@@ -61,11 +88,19 @@ pub fn load(ip: &str) -> Option<Login> {
 
 /// Saves the login for `ip`, or forgets it when `save` is false.
 pub fn store(ip: &str, l: &Login, save: bool) -> Result<(), String> {
-    let mut all: Vec<String> = lines().into_iter().filter(|x| x.split('\t').next() != Some(ip)).collect();
+    let mut all: Vec<String> = lines()
+        .into_iter()
+        .filter(|x| x.split('\t').next() != Some(ip))
+        .collect();
     if save {
         let p = dpapi(l.pass.as_bytes(), true).ok_or("could not encrypt the password")?;
         let c = dpapi(l.code.as_bytes(), true).ok_or("could not encrypt the code")?;
-        all.push(format!("{ip}\t{}\t{}\t{}", l.user.replace('\t', " "), hex(&p), hex(&c)));
+        all.push(format!(
+            "{ip}\t{}\t{}\t{}",
+            l.user.replace('\t', " "),
+            hex(&p),
+            hex(&c)
+        ));
     }
     let p = path();
     std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;

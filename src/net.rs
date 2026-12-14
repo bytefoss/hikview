@@ -83,7 +83,10 @@ pub fn parse_probe_match(s: &str) -> Option<Device> {
 fn rand_hex(n: usize) -> String {
     // shortcut: time+address mixing, not cryptographic; only used for probe ids and Digest cnonce.
     let mut x = Instant::now().elapsed().as_nanos() as u64
-        ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64
         ^ (&n as *const usize as u64);
     (0..n)
         .map(|_| {
@@ -109,7 +112,11 @@ pub fn discover(wait: Duration) -> Vec<Device> {
     let h = rand_hex(16).to_uppercase();
     let probe = format!(
         r#"<?xml version="1.0" encoding="utf-8"?><Probe><Uuid>{}-{}-{}-{}-{}</Uuid><Types>inquiry</Types></Probe>"#,
-        &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
     );
     let lan = primary_ip().unwrap_or(Ipv4Addr::UNSPECIFIED);
     let mut socks = vec![];
@@ -148,7 +155,10 @@ pub fn discover(wait: Duration) -> Vec<Device> {
 // ───────────────────────────── Digest auth ─────────────────────────────
 
 pub fn md5hex(s: &str) -> String {
-    Md5::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    Md5::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[derive(Default)]
@@ -162,10 +172,14 @@ pub struct DigestAuth {
 
 impl DigestAuth {
     pub fn parse<'a>(headers: impl IntoIterator<Item = &'a str>) -> Option<DigestAuth> {
-        let v = headers.into_iter().find(|v| v.trim_start().starts_with("Digest"))?;
+        let v = headers
+            .into_iter()
+            .find(|v| v.trim_start().starts_with("Digest"))?;
         let mut d = DigestAuth::default();
         for part in split_params(&v.trim_start()[6..]) {
-            let Some((k, val)) = part.split_once('=') else { continue };
+            let Some((k, val)) = part.split_once('=') else {
+                continue;
+            };
             let val = val.trim().trim_matches('"').to_string();
             match k.trim().to_ascii_lowercase().as_str() {
                 "realm" => d.realm = val,
@@ -181,14 +195,20 @@ impl DigestAuth {
     pub fn header(&mut self, user: &str, pw: &str, method: &str, uri: &str) -> String {
         let ha1 = md5hex(&format!("{user}:{}:{pw}", self.realm));
         let ha2 = md5hex(&format!("{method}:{uri}"));
-        let mut s = format!(r#"Digest username="{user}", realm="{}", nonce="{}", uri="{uri}""#, self.realm, self.nonce);
+        let mut s = format!(
+            r#"Digest username="{user}", realm="{}", nonce="{}", uri="{uri}""#,
+            self.realm, self.nonce
+        );
         if self.qop {
             self.nc += 1;
             let (nc, cnonce) = (format!("{:08x}", self.nc), rand_hex(8));
             let resp = md5hex(&format!("{ha1}:{}:{nc}:{cnonce}:auth:{ha2}", self.nonce));
             s += &format!(r#", qop=auth, nc={nc}, cnonce="{cnonce}", response="{resp}""#);
         } else {
-            s += &format!(r#", response="{}""#, md5hex(&format!("{ha1}:{}:{ha2}", self.nonce)));
+            s += &format!(
+                r#", response="{}""#,
+                md5hex(&format!("{ha1}:{}:{ha2}", self.nonce))
+            );
         }
         if !self.opaque.is_empty() {
             s += &format!(r#", opaque="{}""#, self.opaque);
@@ -224,10 +244,16 @@ pub struct Response {
 
 impl Response {
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
     pub fn all(&self, name: &str) -> impl Iterator<Item = &str> {
-        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -235,7 +261,11 @@ impl Response {
 fn parse_head(head: &str) -> Result<(u16, Vec<(String, String)>)> {
     let mut lines = head.split("\r\n");
     let status = lines.next().unwrap_or("");
-    let code = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).ok_or(format!("bad response: {status}"))?;
+    let code = status
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or(format!("bad response: {status}"))?;
     let headers = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
@@ -262,8 +292,13 @@ pub struct Rtsp {
 }
 
 fn connect(host: &str, port: u16) -> Result<TcpStream> {
-    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("bad address")?;
-    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| format!("{host}: {e}"))?;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("bad address")?;
+    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("{host}: {e}"))?;
     s.set_read_timeout(Some(Duration::from_secs(10))).ok();
     s.set_nodelay(true).ok();
     Ok(s)
@@ -288,8 +323,15 @@ impl Rtsp {
         loop {
             if let Some(i) = find(&self.buf, b"\r\n\r\n") {
                 let (code, headers) = parse_head(&String::from_utf8_lossy(&self.buf[..i]))?;
-                let mut r = Response { code, headers, body: vec![] };
-                let len: usize = r.get("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut r = Response {
+                    code,
+                    headers,
+                    body: vec![],
+                };
+                let len: usize = r
+                    .get("Content-Length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 while self.buf.len() < i + 4 + len {
                     let n = self.sock.read(&mut chunk).map_err(|e| e.to_string())?;
                     if n == 0 {
@@ -313,9 +355,15 @@ impl Rtsp {
     /// the reply then arrives among the media packets and is skipped).
     pub fn send(&mut self, method: &str, uri: &str, extra: &[&str]) -> Result<()> {
         self.cseq += 1;
-        let mut req = format!("{method} {uri} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: hikview\r\n", self.cseq);
+        let mut req = format!(
+            "{method} {uri} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: hikview\r\n",
+            self.cseq
+        );
         if let Some(a) = self.auth.as_mut() {
-            req += &format!("Authorization: {}\r\n", a.header(&self.user, &self.pass, method, uri));
+            req += &format!(
+                "Authorization: {}\r\n",
+                a.header(&self.user, &self.pass, method, uri)
+            );
         }
         if !self.session.is_empty() {
             req += &format!("Session: {}\r\n", self.session);
@@ -324,7 +372,9 @@ impl Rtsp {
             req += &format!("{e}\r\n");
         }
         req += "\r\n";
-        self.sock.write_all(req.as_bytes()).map_err(|e| e.to_string())
+        self.sock
+            .write_all(req.as_bytes())
+            .map_err(|e| e.to_string())
     }
 
     pub fn request(&mut self, method: &str, uri: &str, extra: &[&str]) -> Result<Response> {
@@ -361,7 +411,11 @@ pub struct Track {
 impl Track {
     /// One `a=fmtp` parameter, case-insensitive name.
     pub fn param(&self, name: &str) -> Option<&str> {
-        self.fmtp.split(';').filter_map(|kv| kv.trim().split_once('=')).find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+        self.fmtp
+            .split(';')
+            .filter_map(|kv| kv.trim().split_once('='))
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
     }
 }
 
@@ -372,7 +426,11 @@ pub fn parse_sdp(sdp: &str, base: &str) -> (Option<Track>, Option<Track>) {
         if let Some(m) = line.strip_prefix("m=") {
             let f: Vec<&str> = m.split_whitespace().collect();
             let pt: u32 = f.get(3).and_then(|p| p.parse().ok()).unwrap_or(0);
-            let mut t = Track { pt, chans: 1, ..Default::default() };
+            let mut t = Track {
+                pt,
+                chans: 1,
+                ..Default::default()
+            };
             match pt {
                 // static payload types need no rtpmap
                 0 => (t.codec, t.rate) = ("PCMU".into(), 8000),
@@ -386,7 +444,9 @@ pub fn parse_sdp(sdp: &str, base: &str) -> (Option<Track>, Option<Track>) {
             };
             continue;
         }
-        let Some(t) = cur.as_deref_mut() else { continue };
+        let Some(t) = cur.as_deref_mut() else {
+            continue;
+        };
         if let Some(rest) = line.strip_prefix(&format!("a=rtpmap:{} ", t.pt)) {
             let p: Vec<&str> = rest.split('/').collect();
             t.codec = p[0].to_uppercase();
@@ -395,7 +455,11 @@ pub fn parse_sdp(sdp: &str, base: &str) -> (Option<Track>, Option<Track>) {
         } else if let Some(f) = line.strip_prefix(&format!("a=fmtp:{} ", t.pt)) {
             t.fmtp = f.into();
         } else if let Some(c) = line.strip_prefix("a=control:") {
-            t.control = if c.starts_with("rtsp://") { c.into() } else { format!("{}/{c}", base.trim_end_matches('/')) };
+            t.control = if c.starts_with("rtsp://") {
+                c.into()
+            } else {
+                format!("{}/{c}", base.trim_end_matches('/'))
+            };
         }
     }
     if let Some(v) = video.as_mut() {
@@ -408,24 +472,44 @@ pub fn parse_sdp(sdp: &str, base: &str) -> (Option<Track>, Option<Track>) {
 
 // ───────────────────────────── ISAPI (HTTP) ─────────────────────────────
 
-fn http_once(ip: &str, port: u16, method: &str, path: &str, body: &str, auth: Option<&str>) -> Result<Response> {
+fn http_once(
+    ip: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+    auth: Option<&str>,
+) -> Result<Response> {
     let mut s = connect(ip, port)?;
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\nUser-Agent: hikview\r\n");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\nUser-Agent: hikview\r\n"
+    );
     if let Some(a) = auth {
         req += &format!("Authorization: {a}\r\n");
     }
     if !body.is_empty() {
-        req += &format!("Content-Type: application/xml\r\nContent-Length: {}\r\n", body.len());
+        req += &format!(
+            "Content-Type: application/xml\r\nContent-Length: {}\r\n",
+            body.len()
+        );
     }
     req += "\r\n";
     req += body;
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = vec![];
-    s.take(1 << 20).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    s.take(1 << 20)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
     let i = find(&raw, b"\r\n\r\n").ok_or("bad HTTP response")?;
     let (code, headers) = parse_head(&String::from_utf8_lossy(&raw[..i]))?;
-    let mut r = Response { code, headers, body: raw[i + 4..].to_vec() };
-    if r.get("Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+    let mut r = Response {
+        code,
+        headers,
+        body: raw[i + 4..].to_vec(),
+    };
+    if r.get("Transfer-Encoding")
+        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+    {
         r.body = dechunk(&r.body);
     }
     Ok(r)
@@ -434,7 +518,15 @@ fn http_once(ip: &str, port: u16, method: &str, path: &str, body: &str, auth: Op
 fn dechunk(mut b: &[u8]) -> Vec<u8> {
     let mut out = vec![];
     while let Some(i) = find(b, b"\r\n") {
-        let n = usize::from_str_radix(String::from_utf8_lossy(&b[..i]).split(';').next().unwrap().trim(), 16).unwrap_or(0);
+        let n = usize::from_str_radix(
+            String::from_utf8_lossy(&b[..i])
+                .split(';')
+                .next()
+                .unwrap()
+                .trim(),
+            16,
+        )
+        .unwrap_or(0);
         if n == 0 || i + 2 + n > b.len() {
             break;
         }
@@ -452,7 +544,14 @@ fn isapi(ip: &str, port: u16, l: &Login, method: &str, path: &str, body: &str) -
     let mut r = http_once(ip, port, method, path, body, None)?;
     if r.code == 401 {
         let mut d = DigestAuth::parse(r.all("WWW-Authenticate")).ok_or(ERR_BAD_LOGIN)?;
-        r = http_once(ip, port, method, path, body, Some(&d.header(&l.user, &l.pass, method, path)))?;
+        r = http_once(
+            ip,
+            port,
+            method,
+            path,
+            body,
+            Some(&d.header(&l.user, &l.pass, method, path)),
+        )?;
     }
     match r.code {
         200 => Ok(String::from_utf8_lossy(&r.body).into_owned()),
@@ -463,11 +562,20 @@ fn isapi(ip: &str, port: u16, l: &Login, method: &str, path: &str, body: &str) -
 
 /// The channel XML with its video set to plain H.264 (H.265+ / smart codec off), or None if it has no codec field.
 pub fn to_h264(xml: &str) -> Option<String> {
-    let (a, b) = (xml.find("<videoCodecType>")? + "<videoCodecType>".len(), xml.find("</videoCodecType>")?);
+    let (a, b) = (
+        xml.find("<videoCodecType>")? + "<videoCodecType>".len(),
+        xml.find("</videoCodecType>")?,
+    );
     let mut x = format!("{}H.264{}", &xml[..a], &xml[b..]);
     if let Some(sc) = x.find("<SmartCodec>") {
-        if let Some(e) = x[sc..].find("<enabled>true</enabled>").filter(|&e| e < x[sc..].find("</SmartCodec>").unwrap_or(0)) {
-            x.replace_range(sc + e..sc + e + "<enabled>true</enabled>".len(), "<enabled>false</enabled>");
+        if let Some(e) = x[sc..]
+            .find("<enabled>true</enabled>")
+            .filter(|&e| e < x[sc..].find("</SmartCodec>").unwrap_or(0))
+        {
+            x.replace_range(
+                sc + e..sc + e + "<enabled>true</enabled>".len(),
+                "<enabled>false</enabled>",
+            );
         }
     }
     Some(x)
@@ -482,7 +590,12 @@ pub fn set_h264(ip: &str, port: u16, l: &Login, stream: u32) -> Result<bool> {
     match tag(&r, "statusCode") {
         Some("1") | None => Ok(false),
         Some("7") => Ok(true),
-        _ => Err(format!("the device refused: {}", tag(&r, "subStatusCode").or(tag(&r, "statusString")).unwrap_or("unknown error"))),
+        _ => Err(format!(
+            "the device refused: {}",
+            tag(&r, "subStatusCode")
+                .or(tag(&r, "statusString"))
+                .unwrap_or("unknown error")
+        )),
     }
 }
 
@@ -500,12 +613,24 @@ pub fn list_cameras(ip: &str, port: u16, l: &Login) -> Result<Vec<Camera>> {
     let mut status: HashMap<u32, &str> = HashMap::new();
     let inputs = isapi_get(ip, port, l, "/ISAPI/System/Video/inputs/channels").unwrap_or_default();
     for b in blocks(&inputs, "VideoInputChannel") {
-        let s = if tag(b, "resDesc") == Some("NO VIDEO") { "No signal" } else { "OK" };
+        let s = if tag(b, "resDesc") == Some("NO VIDEO") {
+            "No signal"
+        } else {
+            "OK"
+        };
         status.insert(num(tag(b, "id")), s);
     }
-    let proxy = isapi_get(ip, port, l, "/ISAPI/ContentMgmt/InputProxy/channels/status").unwrap_or_default();
+    let proxy =
+        isapi_get(ip, port, l, "/ISAPI/ContentMgmt/InputProxy/channels/status").unwrap_or_default();
     for b in blocks(&proxy, "InputProxyChannelStatus") {
-        status.insert(num(tag(b, "id")), if tag(b, "online") == Some("true") { "Online" } else { "Offline" });
+        status.insert(
+            num(tag(b, "id")),
+            if tag(b, "online") == Some("true") {
+                "Online"
+            } else {
+                "Offline"
+            },
+        );
     }
     Ok(blocks(&sc, "StreamingChannel")
         .into_iter()
@@ -534,7 +659,10 @@ mod tests {
             r#"<?xml version="1.0" encoding="UTF-8"?><ProbeMatch><Uuid>X</Uuid><DeviceDescription>DS-7608NI</DeviceDescription><IPv4Address>192.168.1.64</IPv4Address><AnalogChannelNum>0</AnalogChannelNum><DigitalChannelNum>8</DigitalChannelNum></ProbeMatch>"#,
         )
         .unwrap();
-        assert_eq!((d.ip.as_str(), d.channels, d.http_port, d.model.as_str()), ("192.168.1.64", 8, 80, "DS-7608NI"));
+        assert_eq!(
+            (d.ip.as_str(), d.channels, d.http_port, d.model.as_str()),
+            ("192.168.1.64", 8, 80, "DS-7608NI")
+        );
         assert!(parse_probe_match("<Probe><Uuid>X</Uuid></Probe>").is_none());
     }
 
@@ -544,20 +672,36 @@ mod tests {
         let (v, a) = parse_sdp(sdp, "rtsp://1.2.3.4:554/Streaming/Channels/101/");
         let (v, a) = (v.unwrap(), a.unwrap());
         assert_eq!(v.codec, "H265");
-        assert_eq!(v.control, "rtsp://1.2.3.4:554/Streaming/Channels/101/trackID=1");
+        assert_eq!(
+            v.control,
+            "rtsp://1.2.3.4:554/Streaming/Channels/101/trackID=1"
+        );
         assert_eq!((a.codec.as_str(), a.rate), ("PCMU", 8000));
         let aac = "m=audio 0 RTP/AVP 104\r\na=rtpmap:104 mpeg4-generic/16000/1\r\na=fmtp:104 profile-level-id=15; streamtype=5; mode=AAC-hbr; config=1408;SizeLength=13\r\n";
         let a = parse_sdp(aac, "rtsp://x/").1.unwrap();
-        assert_eq!((a.codec.as_str(), a.rate, a.param("config"), a.param("sizelength")), ("MPEG4-GENERIC", 16000, Some("1408"), Some("13")));
+        assert_eq!(
+            (
+                a.codec.as_str(),
+                a.rate,
+                a.param("config"),
+                a.param("sizelength")
+            ),
+            ("MPEG4-GENERIC", 16000, Some("1408"), Some("13"))
+        );
     }
 
     #[test]
     fn digest_qop() {
-        let mut d =
-            DigestAuth::parse([r#"Basic realm="x""#, r#"Digest qop="auth", realm="DS-1", nonce="abc", stale="FALSE""#])
-                .unwrap();
+        let mut d = DigestAuth::parse([
+            r#"Basic realm="x""#,
+            r#"Digest qop="auth", realm="DS-1", nonce="abc", stale="FALSE""#,
+        ])
+        .unwrap();
         let h = d.header("admin", "pw", "GET", "/ISAPI/Streaming/channels");
-        assert!(d.realm == "DS-1" && d.nonce == "abc" && h.contains("qop=auth, nc=00000001"), "{h}");
+        assert!(
+            d.realm == "DS-1" && d.nonce == "abc" && h.contains("qop=auth, nc=00000001"),
+            "{h}"
+        );
     }
 
     #[test]
@@ -580,6 +724,9 @@ mod tests {
 
     #[test]
     fn chunked() {
-        assert_eq!(dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"), b"Wikipedia");
+        assert_eq!(
+            dechunk(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n"),
+            b"Wikipedia"
+        );
     }
 }

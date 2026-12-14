@@ -32,12 +32,27 @@ pub fn mf_startup() {
 /// Windows' synchronous decoder for H.264 or H.265, if one is installed.
 /// (H.265 needs Microsoft's "HEVC Video Extensions".)
 pub fn find_decoder(h265: bool) -> Option<IMFTransform> {
-    find_mft(MFT_CATEGORY_VIDEO_DECODER, MFMediaType_Video, if h265 { MFVideoFormat_HEVC } else { MFVideoFormat_H264 })
+    find_mft(
+        MFT_CATEGORY_VIDEO_DECODER,
+        MFMediaType_Video,
+        if h265 {
+            MFVideoFormat_HEVC
+        } else {
+            MFVideoFormat_H264
+        },
+    )
 }
 
 /// The first synchronous local Media Foundation transform that accepts `subtype`.
-pub fn find_mft(category: windows::core::GUID, major: windows::core::GUID, subtype: windows::core::GUID) -> Option<IMFTransform> {
-    let info = MFT_REGISTER_TYPE_INFO { guidMajorType: major, guidSubtype: subtype };
+pub fn find_mft(
+    category: windows::core::GUID,
+    major: windows::core::GUID,
+    subtype: windows::core::GUID,
+) -> Option<IMFTransform> {
+    let info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: major,
+        guidSubtype: subtype,
+    };
     unsafe {
         let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut n = 0u32;
@@ -73,7 +88,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_ERASEBKGND => LRESULT(1), // the swap chain paints everything
             WM_LBUTTONDBLCLK => {
-                let _ = ShowWindow(hwnd, if IsZoomed(hwnd).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                let _ = ShowWindow(
+                    hwnd,
+                    if IsZoomed(hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
                 LRESULT(0)
             }
             WM_KEYDOWN if wp.0 == 0x1B => {
@@ -88,7 +110,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 /// Creates a video window on the calling thread (which must then call `pump`).
 /// `pos` is a remembered outer window rect; it is used only if it is still on a monitor.
-pub fn create_window(title: &str, width: i32, height: i32, topmost: bool, pos: Option<RECT>) -> R<HWND> {
+pub fn create_window(
+    title: &str,
+    width: i32,
+    height: i32,
+    topmost: bool,
+    pos: Option<RECT>,
+) -> R<HWND> {
     static REG: Once = Once::new();
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None).map_err(e("GetModuleHandle"))?.into();
@@ -106,15 +134,29 @@ pub fn create_window(title: &str, width: i32, height: i32, topmost: bool, pos: O
             };
             RegisterClassExW(&wc);
         });
-        let mut rc = RECT { left: 0, top: 0, right: width, bottom: height };
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
         let _ = AdjustWindowRect(&mut rc, WS_OVERLAPPEDWINDOW, false);
         let (mut x, mut y) = (CW_USEDEFAULT, CW_USEDEFAULT);
         if let Some(p) = pos.filter(|p| p.right - p.left >= 160 && p.bottom - p.top >= 120) {
-            if !windows::Win32::Graphics::Gdi::MonitorFromRect(&p, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL).is_invalid() {
+            if !windows::Win32::Graphics::Gdi::MonitorFromRect(
+                &p,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL,
+            )
+            .is_invalid()
+            {
                 (x, y, rc) = (p.left, p.top, p);
             }
         }
-        let ex = if topmost { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
+        let ex = if topmost {
+            WS_EX_TOPMOST
+        } else {
+            WINDOW_EX_STYLE(0)
+        };
         CreateWindowExW(
             ex,
             w!("HikViewVideo"),
@@ -199,22 +241,31 @@ impl Video {
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1]),
+                Some(&[
+                    D3D_FEATURE_LEVEL_11_1,
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                ]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
                 None,
                 Some(&mut ctx),
             )
             .map_err(e("no GPU video support"))?;
-            let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (device.unwrap(), ctx.unwrap());
+            let (device, ctx): (ID3D11Device, ID3D11DeviceContext) =
+                (device.unwrap(), ctx.unwrap());
             // The decoder uses the device from its own threads.
-            let _ = ctx.cast::<ID3D11Multithread>().map_err(e("multithread"))?.SetMultithreadProtected(true);
+            let _ = ctx
+                .cast::<ID3D11Multithread>()
+                .map_err(e("multithread"))?
+                .SetMultithreadProtected(true);
 
             let mut token = 0u32;
             let mut mgr = None;
             MFCreateDXGIDeviceManager(&mut token, &mut mgr).map_err(e("device manager"))?;
             let mgr = mgr.unwrap();
-            mgr.ResetDevice(&device, token).map_err(e("device manager"))?;
+            mgr.ResetDevice(&device, token)
+                .map_err(e("device manager"))?;
 
             let attrs = dec.GetAttributes().map_err(e("decoder"))?;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
@@ -225,9 +276,18 @@ impl Video {
                 .map_err(e("GPU decoding unavailable"))?;
 
             let input = MFCreateMediaType().map_err(e("media type"))?;
-            input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(e("media type"))?;
             input
-                .SetGUID(&MF_MT_SUBTYPE, if h265 { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(e("media type"))?;
+            input
+                .SetGUID(
+                    &MF_MT_SUBTYPE,
+                    if h265 {
+                        &MFVideoFormat_HEVC
+                    } else {
+                        &MFVideoFormat_H264
+                    },
+                )
                 .map_err(e("media type"))?;
             dec.SetInputType(0, &input, 0).map_err(e("decoder input"))?;
 
@@ -243,7 +303,10 @@ impl Video {
                 .map_err(e("DXGI"))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 2,
                 Scaling: DXGI_SCALING_STRETCH,
@@ -251,7 +314,9 @@ impl Video {
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None).map_err(e("swap chain"))?;
+            let swap = factory
+                .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
+                .map_err(e("swap chain"))?;
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 
             let mut v = Video {
@@ -281,21 +346,44 @@ impl Video {
     fn set_output_type(&mut self) -> R<()> {
         unsafe {
             for i in 0.. {
-                let t = self.dec.GetOutputAvailableType(0, i).map_err(e("no NV12 output"))?;
+                let t = self
+                    .dec
+                    .GetOutputAvailableType(0, i)
+                    .map_err(e("no NV12 output"))?;
                 if t.GetGUID(&MF_MT_SUBTYPE).ok() != Some(MFVideoFormat_NV12) {
                     continue;
                 }
-                self.dec.SetOutputType(0, &t, 0).map_err(e("decoder output"))?;
+                self.dec
+                    .SetOutputType(0, &t, 0)
+                    .map_err(e("decoder output"))?;
                 let fs = t.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
                 self.frame = ((fs >> 32) as u32, fs as u32);
-                self.crop = RECT { left: 0, top: 0, right: self.frame.0 as i32, bottom: self.frame.1 as i32 };
+                self.crop = RECT {
+                    left: 0,
+                    top: 0,
+                    right: self.frame.0 as i32,
+                    bottom: self.frame.1 as i32,
+                };
                 // MFVideoArea: OffsetX(fract u16, value i16), OffsetY(...), Area(cx i32, cy i32)
                 let mut a = [0u8; 16];
-                if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut a, None).is_ok() {
-                    let (x, y) = (i16::from_le_bytes([a[2], a[3]]) as i32, i16::from_le_bytes([a[6], a[7]]) as i32);
-                    let (cx, cy) = (i32::from_le_bytes(a[8..12].try_into().unwrap()), i32::from_le_bytes(a[12..16].try_into().unwrap()));
+                if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut a, None)
+                    .is_ok()
+                {
+                    let (x, y) = (
+                        i16::from_le_bytes([a[2], a[3]]) as i32,
+                        i16::from_le_bytes([a[6], a[7]]) as i32,
+                    );
+                    let (cx, cy) = (
+                        i32::from_le_bytes(a[8..12].try_into().unwrap()),
+                        i32::from_le_bytes(a[12..16].try_into().unwrap()),
+                    );
                     if cx > 0 && cy > 0 {
-                        self.crop = RECT { left: x, top: y, right: x + cx, bottom: y + cy };
+                        self.crop = RECT {
+                            left: x,
+                            top: y,
+                            right: x + cx,
+                            bottom: y + cy,
+                        };
                     }
                 }
                 self.vp = None;
@@ -314,7 +402,8 @@ impl Video {
             buf.Lock(&mut p, None, None).map_err(e("buffer"))?;
             std::ptr::copy_nonoverlapping(annexb.as_ptr(), p, annexb.len());
             buf.Unlock().map_err(e("buffer"))?;
-            buf.SetCurrentLength(annexb.len() as u32).map_err(e("buffer"))?;
+            buf.SetCurrentLength(annexb.len() as u32)
+                .map_err(e("buffer"))?;
             let s = MFCreateSample().map_err(e("sample"))?;
             s.AddBuffer(&buf).map_err(e("sample"))?;
             let _ = s.SetSampleTime(self.ts);
@@ -376,45 +465,82 @@ impl Video {
                 .and_then(|b| b.cast())
                 .map_err(e("frame is not on the GPU"))?;
             let mut tex: Option<ID3D11Texture2D> = None;
-            dx.GetResource(&ID3D11Texture2D::IID, &mut tex as *mut _ as *mut _).map_err(e("frame"))?;
+            dx.GetResource(&ID3D11Texture2D::IID, &mut tex as *mut _ as *mut _)
+                .map_err(e("frame"))?;
             let tex = tex.ok_or("frame")?;
             let slice = dx.GetSubresourceIndex().map_err(e("frame"))?;
 
             if self.vp.is_none() {
                 let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                     InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                    InputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+                    InputFrameRate: DXGI_RATIONAL {
+                        Numerator: 30,
+                        Denominator: 1,
+                    },
                     InputWidth: self.frame.0,
                     InputHeight: self.frame.1,
-                    OutputFrameRate: DXGI_RATIONAL { Numerator: 30, Denominator: 1 },
+                    OutputFrameRate: DXGI_RATIONAL {
+                        Numerator: 30,
+                        Denominator: 1,
+                    },
                     OutputWidth: cw,
                     OutputHeight: ch,
                     Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
                 };
-                let en = self.vdev.CreateVideoProcessorEnumerator(&desc).map_err(e("video processor"))?;
-                let vp = self.vdev.CreateVideoProcessor(&en, 0).map_err(e("video processor"))?;
-                self.vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
-                self.vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-                let black = D3D11_VIDEO_COLOR { Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } } };
-                self.vctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
+                let en = self
+                    .vdev
+                    .CreateVideoProcessorEnumerator(&desc)
+                    .map_err(e("video processor"))?;
+                let vp = self
+                    .vdev
+                    .CreateVideoProcessor(&en, 0)
+                    .map_err(e("video processor"))?;
+                self.vctx
+                    .VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+                self.vctx.VideoProcessorSetStreamFrameFormat(
+                    &vp,
+                    0,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                );
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA {
+                            R: 0.0,
+                            G: 0.0,
+                            B: 0.0,
+                            A: 1.0,
+                        },
+                    },
+                };
+                self.vctx
+                    .VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
                 self.vp = Some((en, vp));
                 self.out_view = None;
             }
             let (en, vp) = self.vp.as_ref().unwrap();
 
             let key = tex.as_raw() as usize;
-            let view = match self.in_views.iter().find(|(k, s, _)| *k == key && *s == slice) {
+            let view = match self
+                .in_views
+                .iter()
+                .find(|(k, s, _)| *k == key && *s == slice)
+            {
                 Some((_, _, v)) => v.clone(),
                 None => {
                     let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                         FourCC: 0,
                         ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
                         Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                            Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: slice },
+                            Texture2D: D3D11_TEX2D_VPIV {
+                                MipSlice: 0,
+                                ArraySlice: slice,
+                            },
                         },
                     };
                     let mut v = None;
-                    self.vdev.CreateVideoProcessorInputView(&tex, en, &d, Some(&mut v)).map_err(e("input view"))?;
+                    self.vdev
+                        .CreateVideoProcessorInputView(&tex, en, &d, Some(&mut v))
+                        .map_err(e("input view"))?;
                     let v = v.unwrap();
                     if self.in_views.len() > 64 {
                         self.in_views.clear();
@@ -428,15 +554,22 @@ impl Video {
                 let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(e("back buffer"))?;
                 let d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                     ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
                 };
                 let mut v = None;
-                self.vdev.CreateVideoProcessorOutputView(&back, en, &d, Some(&mut v)).map_err(e("output view"))?;
+                self.vdev
+                    .CreateVideoProcessorOutputView(&back, en, &d, Some(&mut v))
+                    .map_err(e("output view"))?;
                 self.out_view = v;
             }
 
             // letterbox: fit the picture into the window keeping its aspect ratio
-            let (sw, sh) = ((self.crop.right - self.crop.left) as f32, (self.crop.bottom - self.crop.top) as f32);
+            let (sw, sh) = (
+                (self.crop.right - self.crop.left) as f32,
+                (self.crop.bottom - self.crop.top) as f32,
+            );
             let scale = (cw as f32 / sw).min(ch as f32 / sh);
             let (dw, dh) = ((sw * scale) as i32, (sh * scale) as i32);
             let dst = RECT {
@@ -445,21 +578,34 @@ impl Video {
                 right: (cw as i32 - dw) / 2 + dw,
                 bottom: (ch as i32 - dh) / 2 + dh,
             };
-            let target = RECT { left: 0, top: 0, right: cw as i32, bottom: ch as i32 };
-            self.vctx.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&self.crop));
-            self.vctx.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst));
-            self.vctx.VideoProcessorSetOutputTargetRect(vp, true, Some(&target));
+            let target = RECT {
+                left: 0,
+                top: 0,
+                right: cw as i32,
+                bottom: ch as i32,
+            };
+            self.vctx
+                .VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&self.crop));
+            self.vctx
+                .VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst));
+            self.vctx
+                .VideoProcessorSetOutputTargetRect(vp, true, Some(&target));
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(Some(view)),
                 ..Default::default()
             }];
-            let r = self.vctx.VideoProcessorBlt(vp, self.out_view.as_ref().unwrap(), 0, &streams);
+            let r = self
+                .vctx
+                .VideoProcessorBlt(vp, self.out_view.as_ref().unwrap(), 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             r.map_err(e("draw"))?;
             // 0 = don't wait for vsync: after a stall, queued frames catch up at once
-            self.swap.Present(0, DXGI_PRESENT(0)).ok().map_err(e("present"))?;
+            self.swap
+                .Present(0, DXGI_PRESENT(0))
+                .ok()
+                .map_err(e("present"))?;
             self.frames += 1;
         }
         Ok(())

@@ -13,7 +13,8 @@ impl Audio {
     pub fn new(rate: u32) -> Result<Audio, String> {
         let err = |e: windows::core::Error| format!("audio: {}", e.message());
         unsafe {
-            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
+            let en: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(err)?;
             let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).map_err(err)?;
             let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(err)?;
             let fmt = WAVEFORMATEX {
@@ -37,13 +38,21 @@ impl Audio {
                 .map_err(err)?;
             let render = client.GetService().map_err(err)?;
             client.Start().map_err(err)?;
-            Ok(Audio { client, render, rate })
+            Ok(Audio {
+                client,
+                render,
+                rate,
+            })
         }
     }
 
     pub fn play(&self, pcm: &[i16]) {
         unsafe {
-            let (Ok(size), Ok(pad)) = (self.client.GetBufferSize(), self.client.GetCurrentPadding()) else { return };
+            let (Ok(size), Ok(pad)) =
+                (self.client.GetBufferSize(), self.client.GetCurrentPadding())
+            else {
+                return;
+            };
             if pad > self.rate * 3 / 10 {
                 return; // keep delay under ~300 ms: drop rather than fall behind
             }
