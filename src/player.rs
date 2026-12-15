@@ -459,21 +459,25 @@ fn session(
             let ch = acc[i + 1];
             let pkt = &mut acc[i + 4..i + 4 + len];
             i += 4 + len;
+            let marker = pkt.len() > 1 && pkt[1] & 0x80 != 0; // RTP marker: last packet of a frame
             let Some((range, enc)) = depack::parse_rtp(pkt) else {
                 continue;
             };
             let payload = &mut pkt[range];
             match ch {
                 0 => {
-                    vbuf.clear();
                     dp.feed(&mut vbuf, payload, enc);
                     if dp.err.is_some() {
                         break;
                     }
-                    if vbuf.is_empty() {
+                    // One whole frame per decoder sample: the HEVC decoder crashes on partial frames.
+                    // The size cap covers cameras that never set the marker bit.
+                    if vbuf.is_empty() || !marker && vbuf.len() < 4 << 20 {
                         continue;
                     }
-                    if let Err(e) = sink.video(&vbuf) {
+                    let res = sink.video(&vbuf);
+                    vbuf.clear();
+                    if let Err(e) = res {
                         if !sink.alive() {
                             break; // the user closed ffplay between checks
                         }
