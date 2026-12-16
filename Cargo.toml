@@ -9,10 +9,35 @@ publish = false
 [dependencies]
 aes = "0.9.4"
 md-5 = "0.11.0"
-native-windows-derive = "1.0.5"
-native-windows-gui = { version = "1.0.13", default-features = false, features = ["list-view", "notice", "embed-resource", "high-dpi"] }
+# in-app ffplay download: checksum check and unzip
+sha2 = "0.11.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies]
+native-windows-derive = "1.0.5"
+native-windows-gui = { version = "1.0.13", default-features = false, features = ["list-view", "notice", "embed-resource", "high-dpi", "progress-bar", "menu"] }
+
+# macOS and Linux: logins in the OS keychain, AAC decoded in Rust
+[target.'cfg(not(windows))'.dependencies]
+keyring = "4.2.0"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac"] }
+
+# macOS: the native AppKit window
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+dispatch2 = "0.3.1"
+# camera windows: AVSampleBufferDisplayLayer decodes H.264/H.265 with VideoToolbox
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["std", "AVSampleBufferDisplayLayer", "AVQueuedSampleBufferRendering", "objc2-core-media", "objc2-quartz-core"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber"] }
+
+# Linux: the GTK4 window; video and audio go through ffplay
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+gtk4 = "0.11.5"
+
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.101.0"
 features = [
     "Win32_Foundation",

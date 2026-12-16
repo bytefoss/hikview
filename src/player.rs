@@ -5,18 +5,41 @@ use crate::audio::Audio;
 use crate::depack::{self, Depack};
 use crate::net::{self, Login, Rtsp};
 use crate::settings;
+#[cfg(target_os = "macos")]
+use crate::video::WindowRef as HWND; // a camera window, as on Windows
+#[cfg(any(windows, target_os = "macos"))]
 use crate::video::{self, Video};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, RECT};
+#[cfg(windows)]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+#[cfg(windows)]
 use windows::Win32::System::JobObjects::*;
+#[cfg(windows)]
 use windows::Win32::System::Threading::GetCurrentProcess;
 
+/// A window's outer rect (Windows' RECT layout), remembered per camera.
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Linux: video always plays through ffplay.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const ERR_NO_FFPLAY: &str = "Video plays through ffplay, which isn't installed: click \"Download and install ffplay\" (or install FFmpeg, e.g. `sudo apt install ffmpeg`), then click Play again.";
+
 /// H.265 with neither Windows' HEVC decoder nor ffplay: the GUI offers fixes.
+#[cfg(windows)]
 pub const ERR_NO_HEVC: &str = "This camera sends H.265, which this PC can't decode.";
 
 #[derive(Clone)]
@@ -30,12 +53,12 @@ pub struct Req {
     pub title: String,
 }
 
-/// Appends to %APPDATA%\HikView\hikview.log (or the file HIKVIEW_LOG names).
+/// Appends to hikview.log in `settings::app_dir()` (or the file HIKVIEW_LOG names).
 pub fn log(msg: &str) {
     let path = std::env::var_os("HIKVIEW_LOG")
         .map(PathBuf::from)
         .or_else(|| {
-            let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("HikView");
+            let dir = settings::app_dir()?;
             std::fs::create_dir_all(&dir).ok()?;
             Some(dir.join("hikview.log"))
         });
@@ -52,6 +75,7 @@ pub fn log(msg: &str) {
     }
 }
 
+#[cfg(windows)]
 /// Puts this process in a job that kills child processes (ffplay fallbacks) when HikView exits.
 pub fn init_job() {
     unsafe {
@@ -71,6 +95,7 @@ pub fn init_job() {
     }
 }
 
+#[cfg(windows)]
 fn com_init() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -80,6 +105,7 @@ fn com_init() {
 // ───────────────────────────── output: native window or ffplay ─────────────────────────────
 
 enum Sink {
+    #[cfg(any(windows, target_os = "macos"))]
     Native(HWND, Video),
     Ffplay(Child),
 }
@@ -87,6 +113,7 @@ enum Sink {
 impl Sink {
     fn alive(&mut self) -> bool {
         match self {
+            #[cfg(any(windows, target_os = "macos"))]
             Sink::Native(h, _) => video::pump(*h),
             Sink::Ffplay(c) => matches!(c.try_wait(), Ok(None)),
         }
@@ -94,6 +121,7 @@ impl Sink {
 
     fn video(&mut self, data: &[u8]) -> Result<(), String> {
         match self {
+            #[cfg(any(windows, target_os = "macos"))]
             Sink::Native(_, v) => v.decode(data),
             Sink::Ffplay(c) => c
                 .stdin
@@ -108,6 +136,7 @@ impl Sink {
 impl Drop for Sink {
     fn drop(&mut self) {
         match self {
+            #[cfg(any(windows, target_os = "macos"))]
             Sink::Native(h, _) => video::close_window(*h),
             Sink::Ffplay(c) => {
                 let _ = c.kill();
@@ -116,15 +145,183 @@ impl Drop for Sink {
     }
 }
 
-/// ffplay.exe next to hikview.exe, else on PATH.
+/// ffplay next to hikview, else on PATH (on macOS also Homebrew's folders, which apps started
+/// from Finder don't have on PATH), else the copy `install_ffplay` put in the app folder.
 pub fn ffplay_path() -> Option<PathBuf> {
-    let local = std::env::current_exe().ok()?.with_file_name("ffplay.exe");
+    let name = if cfg!(windows) {
+        "ffplay.exe"
+    } else {
+        "ffplay"
+    };
+    let local = std::env::current_exe().ok()?.with_file_name(name);
     if local.exists() {
         return Some(local);
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("ffplay.exe"))
-        .find(|p| p.exists())
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
+    dirs.extend(settings::app_dir().map(|d| d.join("bin"))); // where `install_ffplay` puts it
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.exists())
+}
+
+/// Downloads a static ffplay into the app folder's `bin`, checks its SHA-256, and makes sure it
+/// runs; `progress` gets the percent downloaded. Builds: Martin Riedl's FFmpeg 9.1 on macOS and
+/// Linux, gyan.dev's 9.1 "essentials" build (linked from ffmpeg.org) on Windows. Uses the system's curl.
+// ponytail: pinned builds, sizes and hashes; bump them here for a newer FFmpeg
+pub fn install_ffplay(progress: &dyn Fn(u32)) -> Result<PathBuf, String> {
+    use sha2::{Digest, Sha256};
+    let riedl = |build: &str| format!("https://ffmpeg.martin-riedl.de/download/{build}/ffplay.zip");
+    let (url, size, sha256, entry_name) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => (
+            riedl("macos/arm64/1795207104_9.1"),
+            29_092_919,
+            "aca254ff38e39185f833127edd003e2c1e3c766c588cc3780186a8eda75ebdf6",
+            "ffplay",
+        ),
+        ("macos", "x86_64") => (
+            riedl("macos/amd64/1795212433_9.1"),
+            34_629_158,
+            "e4ee17a88e82f6c684a0d2ba27aea8d56b1198d4cbc95dada5688c702b650a9e",
+            "ffplay",
+        ),
+        ("linux", "x86_64") => (
+            riedl("linux/amd64/1795205506_9.1"),
+            34_111_388,
+            "9e037bb55afdf8360f5fbcff2290e0ecbfc85c4e3da5f8ecac0dffb55b7535b6",
+            "ffplay",
+        ),
+        ("linux", "aarch64") => (
+            riedl("linux/arm64/1795204341_9.1"),
+            29_475_506,
+            "e1305c4d4b69903f51287f166cdbd33201b0e2cdac12e6f430c8974b0605ecd4",
+            "ffplay",
+        ),
+        // x64 build; Windows on ARM runs it through emulation. gyan.dev's own GitHub release:
+        // the same file as on gyan.dev, which is far slower to download from.
+        ("windows", "x86_64" | "aarch64") => (
+            "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip".into(),
+            119_467_219,
+            "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+            "ffmpeg-9.1-essentials_build/bin/ffplay.exe",
+        ),
+        (os, arch) => {
+            return Err(format!(
+                "no ffplay download for {os} on {arch}; install FFmpeg yourself"
+            ));
+        }
+    };
+    let exe_name = if cfg!(windows) {
+        "ffplay.exe"
+    } else {
+        "ffplay"
+    };
+    let dir = settings::app_dir()
+        .ok_or("no home folder to install into")?
+        .join("bin");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let (zip_path, part_path, exe_path) = (
+        dir.join("ffplay.zip.part"),
+        dir.join(format!("{exe_name}.part")),
+        dir.join(exe_name),
+    );
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "20",
+        "--max-time",
+        "1800",
+        "-o",
+    ])
+    .arg(&zip_path)
+    .arg(&url)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    curl.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut curl = curl
+        .spawn()
+        .map_err(|e| format!("could not run curl ({e}); install curl or FFmpeg"))?;
+    let result = (|| {
+        // progress: how much of the (known) size has landed on disk
+        let status = loop {
+            if let Some(status) = curl.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            let got = std::fs::metadata(&zip_path).map_or(0, |m| m.len());
+            progress((got * 100 / size).min(99) as u32);
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        if status.code() == Some(127) {
+            return Err("curl isn't installed; install curl or FFmpeg".into()); // shell's "not found"
+        }
+        if !status.success() {
+            let mut why = String::new();
+            let _ = curl.stderr.take().map(|mut e| e.read_to_string(&mut why));
+            return Err(format!("download failed: {}", why.trim()));
+        }
+        let mut zip_file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut chunk = vec![0u8; 1 << 20];
+        loop {
+            let n = zip_file.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&chunk[..n]);
+        }
+        let got: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if got != sha256 {
+            return Err("the download is damaged or was changed (checksum mismatch)".into());
+        }
+        let mut archive = zip::ZipArchive::new(zip_file)
+            .map_err(|e| format!("could not open the download: {e}"))?;
+        let mut entry = archive
+            .by_name(entry_name)
+            .map_err(|e| format!("no ffplay in the download: {e}"))?;
+        let mut part = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut part)
+            .map_err(|e| format!("could not unpack ffplay: {e}"))?;
+        drop(part);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+        }
+        let mut check = Command::new(&part_path);
+        check
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        check.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        if !check.status().is_ok_and(|s| s.success()) {
+            return Err(
+                "the downloaded ffplay does not run on this system; install FFmpeg yourself".into(),
+            );
+        }
+        std::fs::rename(&part_path, &exe_path).map_err(|e| e.to_string())?;
+        progress(100);
+        Ok(exe_path.clone())
+    })();
+    let _ = curl.kill();
+    let _ = std::fs::remove_file(&zip_path);
+    let _ = std::fs::remove_file(&part_path);
+    log(&format!("ffplay install from {url}: {result:?}"));
+    result
 }
 
 fn fallback(
@@ -136,12 +333,20 @@ fn fallback(
     why: &str,
 ) -> Result<Sink, String> {
     let Some(exe) = ffplay_path() else {
-        if h265 {
-            return Err(ERR_NO_HEVC.into());
-        }
+        #[cfg(target_os = "macos")]
         return Err(format!(
-            "Windows can't play this H.264 stream ({why}). Put ffplay.exe next to hikview.exe to play it with FFmpeg instead."
+            "macOS can't play this stream ({why}). Install FFmpeg (`brew install ffmpeg`) to play it with ffplay instead."
         ));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        return Err(ERR_NO_FFPLAY.into());
+        #[cfg(windows)]
+        return Err(if h265 {
+            ERR_NO_HEVC.into()
+        } else {
+            format!(
+                "Windows can't play this H.264 stream ({why}). Put ffplay.exe next to hikview.exe to play it with FFmpeg instead."
+            )
+        });
     };
     log(&format!("{title}: falling back to ffplay ({why})"));
     // same window size/place as the native window; otherwise ffplay opens at the video's own size,
@@ -192,17 +397,21 @@ fn fallback(
         "-i",
         "pipe:0",
     ]);
-    Command::new(exe)
+    let mut ffplay = Command::new(exe);
+    ffplay
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000 | 0x0000_4000) // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    ffplay.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    ffplay
         .spawn()
         .map(Sink::Ffplay)
         .map_err(|e| format!("could not start ffplay: {e}"))
 }
 
+#[cfg(windows)]
 fn open_sink(
     h265: bool,
     title: &str,
@@ -223,6 +432,44 @@ fn open_sink(
         }
     };
     fallback(h265, title, on_top, size, pos, &why)
+}
+
+/// macOS: the native camera window, or ffplay if macOS can't decode the stream.
+#[cfg(target_os = "macos")]
+fn open_sink(
+    h265: bool,
+    title: &str,
+    size: (i32, i32),
+    on_top: bool,
+    pos: Option<RECT>,
+) -> Result<Sink, String> {
+    let win = video::create_window(title, size.0, size.1, on_top, pos)?;
+    match Video::new(win, h265) {
+        Ok(v) => Ok(Sink::Native(win, v)),
+        Err(e) => {
+            video::close_window(win);
+            fallback(h265, title, on_top, size, pos, &e)
+        }
+    }
+}
+
+/// Linux: ffplay is the video window.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn open_sink(
+    h265: bool,
+    title: &str,
+    size: (i32, i32),
+    on_top: bool,
+    pos: Option<RECT>,
+) -> Result<Sink, String> {
+    fallback(
+        h265,
+        title,
+        on_top,
+        size,
+        pos,
+        "ffplay is the player on this OS",
+    )
 }
 
 // ───────────────────────────── a camera session ─────────────────────────────
@@ -259,7 +506,9 @@ fn win_key(r: &Req) -> String {
 /// Plays one camera until its window is closed. Reconnects on its own when the network or
 /// device drops; `note` reports non-fatal problems (e.g. no audio).
 pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
+    #[cfg(windows)]
     com_init();
+    #[cfg(windows)]
     video::mf_startup();
     let mut out: Option<(Sink, bool)> = None; // the window (or ffplay) and its codec, kept across reconnects
     let mut rect = settings::get(&win_key(r)).and_then(|v| {
@@ -290,6 +539,7 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
             wait = 2; // it had been running fine: start the backoff over
         }
         log(&format!("{}: {}; reconnecting in {wait} s", r.title, f.msg));
+        #[cfg(any(windows, target_os = "macos"))]
         if let Sink::Native(h, _) = sink {
             video::set_title(*h, &format!("{} - reconnecting…", r.title));
         }
@@ -419,6 +669,7 @@ fn session(
         ));
     }
     let (sink, _) = out.as_mut().unwrap();
+    #[cfg(any(windows, target_os = "macos"))]
     if let Sink::Native(h, _) = sink {
         video::set_title(*h, &shown);
     }
@@ -440,6 +691,7 @@ fn session(
             break Ok(()); // window closed
         }
         if last_rect.elapsed() > Duration::from_secs(1) {
+            #[cfg(any(windows, target_os = "macos"))]
             if let Sink::Native(h, _) = sink {
                 *rect = video::normal_rect(*h).or(*rect);
             }
@@ -482,7 +734,11 @@ fn session(
                             break; // the user closed ffplay between checks
                         }
                         // GPU path failed mid-stream: hand over to ffplay once
-                        if switched || !matches!(sink, Sink::Native(..)) {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        let is_native = matches!(sink, Sink::Native(..));
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        let is_native = false;
+                        if switched || !is_native {
                             return Err(fatal(e));
                         }
                         switched = true;
@@ -560,9 +816,10 @@ fn session(
     if !dp.calibrated() {
         log(&format!("  first NALs:\n  {}", dp.trace.join("\n  ")));
     }
+    #[cfg(any(windows, target_os = "macos"))]
     if let Sink::Native(_, v) = sink {
         log(&format!(
-            "{}: {} frames shown on the GPU so far",
+            "{}: {} frames sent to the system decoder so far",
             r.title, v.frames
         ));
     }
@@ -571,7 +828,9 @@ fn session(
 
 /// Developer check: plays a raw .h264/.h265 file through the same output path.
 pub fn play_file(path: &str) -> Result<String, String> {
+    #[cfg(windows)]
     com_init();
+    #[cfg(windows)]
     video::mf_startup();
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let h265 = path.ends_with(".h265") || path.ends_with(".hevc");
@@ -588,8 +847,9 @@ pub fn play_file(path: &str) -> Result<String, String> {
     std::thread::sleep(Duration::from_millis(500));
     sink.alive();
     Ok(match &sink {
+        #[cfg(any(windows, target_os = "macos"))]
         Sink::Native(_, v) => format!(
-            "native GPU path: {nals} NAL units fed, {} frames shown",
+            "native path: {nals} NAL units fed, {} frames decoded",
             v.frames
         ),
         Sink::Ffplay(_) => format!("ffplay fallback: {nals} NAL units fed"),
