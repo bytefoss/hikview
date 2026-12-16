@@ -56,6 +56,8 @@ on the GPU (on Windows, a 1080p stream costs about 2% of one CPU core).
    the Microsoft Store page) or **download ffplay**. **Tools → Switch selected camera to H.264 and
    play** instead changes that camera's stream to H.264 on the device (through ISAPI), so it plays
    natively everywhere.
+4. **Tools → Play H.265 with ffplay** sends every H.265 camera to ffplay instead of Microsoft's
+   decoder, for PCs where HEVC Video Extensions crash or misbehave.
 
 ### macOS
 

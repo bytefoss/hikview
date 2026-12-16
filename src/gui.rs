@@ -47,6 +47,10 @@ pub struct App {
     #[nwg_events(OnMenuItemSelected: [App::install_ffplay])]
     install_ffplay_item: nwg::MenuItem,
 
+    #[nwg_control(parent: tools_menu, text: "Play H.265 with ffplay")]
+    #[nwg_events(OnMenuItemSelected: [App::toggle_hevc_ffplay])]
+    hevc_ffplay_item: nwg::MenuItem,
+
     #[nwg_control(parent: tools_menu, text: "Switch selected camera to H.264 and play")]
     #[nwg_events(OnMenuItemSelected: [App::play_as_h264])]
     switch_h264_item: nwg::MenuItem,
@@ -219,6 +223,8 @@ impl App {
             }
         };
         self.show_ffplay_row(false);
+        self.hevc_ffplay_item
+            .set_checked(settings::flag("hevc_ffplay", false));
         self.hd.set_check_state(state(settings::flag("hd", true)));
         self.on_top
             .set_check_state(state(settings::flag("on_top", false)));
@@ -251,6 +257,23 @@ impl App {
         };
         settings::set("hd", on(&self.hd));
         settings::set("on_top", on(&self.on_top));
+    }
+
+    /// Tools > "Play H.265 with ffplay": for PCs where Microsoft's HEVC decoder crashes.
+    fn toggle_hevc_ffplay(&self) {
+        let is_on = !self.hevc_ffplay_item.checked();
+        self.hevc_ffplay_item.set_checked(is_on);
+        settings::set("hevc_ffplay", if is_on { "1" } else { "0" });
+        if !is_on {
+            self.set_status("H.265 cameras play with Windows' decoder again.");
+        } else if player::ffplay_path().is_none() {
+            self.show_ffplay_row(true);
+            self.set_status(
+                "H.265 cameras will play with ffplay: click \"Download ffplay\" first.",
+            );
+        } else {
+            self.set_status("H.265 cameras will play with ffplay.");
+        }
     }
 
     fn exit(&self) {

@@ -419,6 +419,20 @@ fn open_sink(
     on_top: bool,
     pos: Option<RECT>,
 ) -> Result<Sink, String> {
+    // Tools > "Play H.265 with ffplay": skips Microsoft's HEVC decoder, which crashes on some PCs
+    if h265 && settings::flag("hevc_ffplay", false) {
+        if ffplay_path().is_none() {
+            return Err("H.265 is set to play with ffplay, which isn't installed: click \"Download ffplay\", or turn off Tools > Play H.265 with ffplay.".into());
+        }
+        return fallback(
+            h265,
+            title,
+            on_top,
+            size,
+            pos,
+            "H.265 is set to play with ffplay",
+        );
+    }
     let why = if video::find_decoder(h265).is_none() {
         "no Windows decoder installed".to_string()
     } else {
