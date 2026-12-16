@@ -233,8 +233,12 @@ pub struct Video {
 
 impl Video {
     pub fn new(hwnd: HWND, h265: bool) -> R<Video> {
+        // each step is logged before it runs: if the decoder crashes the process, the last line names the call
+        let log_step = |step: &str| crate::player::log(&format!("decoder setup: {step}"));
+        log_step("loading the decoder");
         let dec = find_decoder(h265).ok_or("no Windows decoder for this codec")?;
         unsafe {
+            log_step("creating the GPU device");
             let (mut device, mut ctx) = (None, None);
             D3D11CreateDevice(
                 None,
@@ -267,6 +271,7 @@ impl Video {
             mgr.ResetDevice(&device, token)
                 .map_err(e("device manager"))?;
 
+            log_step("handing the GPU to the decoder");
             let attrs = dec.GetAttributes().map_err(e("decoder"))?;
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
                 return Err("decoder cannot use the GPU".into());
@@ -275,6 +280,7 @@ impl Video {
             dec.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize)
                 .map_err(e("GPU decoding unavailable"))?;
 
+            log_step("setting the input type");
             let input = MFCreateMediaType().map_err(e("media type"))?;
             input
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
@@ -296,6 +302,7 @@ impl Video {
                 return Err("decoder does not hand out GPU frames".into());
             }
 
+            log_step("creating the swap chain");
             let factory: IDXGIFactory2 = device
                 .cast::<IDXGIDevice>()
                 .and_then(|d| d.GetAdapter())
@@ -336,9 +343,12 @@ impl Video {
                 ts: 0,
                 frames: 0,
             };
+            log_step("choosing the output type");
             v.set_output_type()?;
+            log_step("starting the stream");
             let _ = v.dec.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = v.dec.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            log_step("ready");
             Ok(v)
         }
     }
