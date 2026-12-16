@@ -422,6 +422,11 @@ fn open_sink(
     let why = if video::find_decoder(h265).is_none() {
         "no Windows decoder installed".to_string()
     } else {
+        // logged before the decoder sees any data: if it crashes the process, this is the last line
+        log(&format!(
+            "{title}: decoding with Windows' {} decoder",
+            if h265 { "H.265" } else { "H.264" }
+        ));
         let hwnd = video::create_window(title, size.0, size.1, on_top, pos)?;
         match Video::new(hwnd, h265) {
             Ok(v) => return Ok(Sink::Native(hwnd, v)),
@@ -592,6 +597,16 @@ fn session(
         "H265" => true,
         c => return Err(fatal(format!("video codec {c} is not supported"))),
     };
+    log(&format!(
+        "{}: opening {path}: {} video, verification code {}",
+        r.title,
+        v.codec,
+        if r.login.code.is_empty() {
+            "not set"
+        } else {
+            "set"
+        }
+    ));
     let setup = s
         .request(
             "SETUP",
@@ -685,6 +700,7 @@ fn session(
     let (mut last_data, mut last_ping, mut last_rect) =
         (Instant::now(), Instant::now(), Instant::now());
     let mut switched = false;
+    let mut frames_sent = 0u64;
 
     let result = loop {
         if !sink.alive() {
@@ -727,7 +743,24 @@ fn session(
                     if vbuf.is_empty() || !marker && vbuf.len() < 4 << 20 {
                         continue;
                     }
+                    // the first frame and the stream-key check are logged early, so a crash still leaves them
+                    if frames_sent == 0 {
+                        log(&format!(
+                            "{}: sending the first frame ({} bytes)",
+                            r.title,
+                            vbuf.len()
+                        ));
+                    }
                     let res = sink.video(&vbuf);
+                    frames_sent += 1;
+                    if frames_sent == 1 || frames_sent == 100 {
+                        log(&format!(
+                            "{}: {frames_sent} frame(s) sent; calibrated={} key={}",
+                            r.title,
+                            dp.calibrated(),
+                            dp.key_info()
+                        ));
+                    }
                     vbuf.clear();
                     if let Err(e) = res {
                         if !sink.alive() {
