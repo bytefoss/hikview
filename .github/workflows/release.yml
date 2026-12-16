@@ -1,0 +1,86 @@
+# Pushing a version tag (e.g. `git tag v0.2.0 && git push origin v0.2.0`) builds HikView for every
+# platform and attaches the files to a draft GitHub release. Write the notes, then publish it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            file: hikview.exe
+          - os: macos-latest
+            file: hikview-macos-universal.dmg
+          # built on Ubuntu 24.04, so it needs glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 and newer)
+          - os: ubuntu-24.04
+            file: hikview-linux-x64.tar.gz
+          - os: ubuntu-24.04-arm
+            file: hikview-linux-arm64.tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag matches Cargo.toml
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"; exit 1
+          fi
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release
+          cp target/release/hikview.exe ${{ matrix.file }}
+
+      - name: Build (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          scripts/build-dmg.sh
+          cp target/dmg/hikview-*-macos-universal.dmg ${{ matrix.file }}
+
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libgtk-4-dev
+          cargo build --release
+          tar -czf ${{ matrix.file }} -C target/release hikview
+
+      - name: Checksum
+        shell: bash
+        run: |
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+          $sum ${{ matrix.file }} > ${{ matrix.file }}.sha256
+          cat ${{ matrix.file }}.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "HikView $GITHUB_REF_NAME" \
+            --generate-notes
