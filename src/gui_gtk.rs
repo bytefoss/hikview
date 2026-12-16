@@ -725,7 +725,7 @@ fn build_window(gtk_app: &gtk::Application) {
 
 pub fn run() {
     let gtk_app = gtk::Application::builder()
-        .application_id("io.github.bytefoss.HikView")
+        .application_id("com.bytefoss.HikView")
         .build();
     gtk_app.connect_activate(build_window);
     gtk_app.run_with_args::<&str>(&[]); // HikView reads its own arguments in main.rs
