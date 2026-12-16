@@ -240,6 +240,26 @@ impl App {
         self.show_ffplay_row(false);
         self.hevc_ffplay_item
             .set_checked(settings::flag("hevc_ffplay", false));
+        // the last run died inside Microsoft's H.265 decoder (issue #1): play H.265 with ffplay from now on
+        if settings::flag(player::HEVC_DECODER_RUNNING, false) {
+            settings::set(player::HEVC_DECODER_RUNNING, "0");
+            settings::set("hevc_ffplay", "1");
+            self.hevc_ffplay_item.set_checked(true);
+            let is_missing = player::ffplay_path().is_none();
+            self.show_ffplay_row(is_missing);
+            nwg::modal_info_message(
+                &self.window,
+                "HikView",
+                &format!(
+                    "Windows' H.265 decoder crashed HikView last time, so H.265 cameras will play with ffplay from now on.{}\n\nTo go back, turn off Tools > Play H.265 with ffplay.",
+                    if is_missing {
+                        "\n\nClick \"Download ffplay\" to get it first."
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
         self.hd.set_check_state(state(settings::flag("hd", true)));
         self.on_top
             .set_check_state(state(settings::flag("on_top", false)));

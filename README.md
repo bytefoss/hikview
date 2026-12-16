@@ -61,7 +61,8 @@ on the GPU (on Windows, a 1080p stream costs about 2% of one CPU core).
    play** instead changes that camera's stream to H.264 on the device (through ISAPI), so it plays
    natively everywhere.
 4. **Tools → Play H.265 with ffplay** sends every H.265 camera to ffplay instead of Microsoft's
-   decoder, for PCs where HEVC Video Extensions crash or misbehave.
+   decoder, for PCs where HEVC Video Extensions crash or misbehave. If that decoder crashes
+   HikView, it turns this on by itself at the next start and says so.
 
 ### macOS
 
