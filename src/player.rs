@@ -456,6 +456,11 @@ fn fallback(
         .map_err(|e| format!("could not start ffplay: {e}"))
 }
 
+/// Set while Microsoft's H.265 decoder starts up. If HikView finds it still set when it starts, the
+/// decoder crashed the last run, and H.265 is switched to ffplay (issue #1).
+#[cfg(windows)]
+pub const HEVC_DECODER_RUNNING: &str = "hevc_decoder_running";
+
 #[cfg(windows)]
 fn open_sink(
     h265: bool,
@@ -486,6 +491,10 @@ fn open_sink(
             "{title}: decoding with Windows' {} decoder",
             if h265 { "H.265" } else { "H.264" }
         ));
+        // cleared after 100 frames or when the session returns; still set at the next start = it crashed
+        if h265 {
+            settings::set(HEVC_DECODER_RUNNING, "1");
+        }
         let hwnd = video::create_window(title, size.0, size.1, on_top, pos)?;
         match Video::new(hwnd, h265) {
             Ok(v) => return Ok(Sink::Native(hwnd, v)),
@@ -588,6 +597,11 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
     let result = loop {
         let started = Instant::now();
         let res = session(r, &mut out, &mut rect, first, note);
+        // the session returned, so the decoder didn't take the process down
+        #[cfg(windows)]
+        if settings::flag(HEVC_DECODER_RUNNING, false) {
+            settings::set(HEVC_DECODER_RUNNING, "0");
+        }
         first = false;
         let f = match res {
             Ok(()) => break Ok(()),
@@ -820,6 +834,11 @@ fn session(
                             dp.key_info()
                         ));
                     }
+                    // ponytail: one flag for all cameras; another camera's crash in this window goes unnoticed
+                    #[cfg(windows)]
+                    if frames_sent == 100 && h265 && matches!(sink, Sink::Native(..)) {
+                        settings::set(HEVC_DECODER_RUNNING, "0");
+                    }
                     vbuf.clear();
                     if let Err(e) = res {
                         if !sink.alive() {
@@ -937,6 +956,8 @@ pub fn play_file(path: &str) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(8));
     }
     std::thread::sleep(Duration::from_millis(500));
+    #[cfg(windows)]
+    settings::set(HEVC_DECODER_RUNNING, "0");
     sink.alive();
     Ok(match &sink {
         #[cfg(any(windows, target_os = "macos"))]
