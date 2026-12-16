@@ -21,6 +21,8 @@ enum Msg {
     Status(String),
     Error(String),
     NeedHevc(Req),
+    FfplayProgress(u32),
+    FfplayInstalled(Result<std::path::PathBuf, String>),
 }
 
 /// Microsoft Store page of "HEVC Video Extensions".
@@ -34,9 +36,20 @@ pub struct App {
     #[nwg_resource(source_embed: Some(&data.embed), source_embed_id: 1)]
     icon: nwg::Icon,
 
-    #[nwg_control(size: (560, 520), position: (300, 200), title: "HikView", icon: Some(&data.icon), flags: "MAIN_WINDOW|VISIBLE")]
+    #[nwg_control(size: (560, 560), position: (300, 200), title: "HikView", icon: Some(&data.icon), flags: "MAIN_WINDOW|VISIBLE")]
     #[nwg_events(OnInit: [App::init], OnWindowClose: [App::exit])]
     window: nwg::Window,
+
+    #[nwg_control(parent: window, text: "&Tools")]
+    tools_menu: nwg::Menu,
+
+    #[nwg_control(parent: tools_menu, text: "Install ffplay…")]
+    #[nwg_events(OnMenuItemSelected: [App::install_ffplay])]
+    install_ffplay_item: nwg::MenuItem,
+
+    #[nwg_control(parent: tools_menu, text: "Switch selected camera to H.264 and play")]
+    #[nwg_events(OnMenuItemSelected: [App::play_as_h264])]
+    switch_h264_item: nwg::MenuItem,
 
     #[nwg_layout(parent: window, spacing: 4, margin: [8, 8, 8, 8])]
     grid: nwg::GridLayout,
@@ -98,6 +111,20 @@ pub struct App {
     #[nwg_control(text: "")]
     #[nwg_layout_item(layout: grid, row: 11, col: 0, col_span: 4)]
     status: nwg::Label,
+
+    // ffplay download row: hidden until a stream needs ffplay and it isn't installed
+    #[nwg_control(text: "ffplay (part of FFmpeg) plays streams the system can't decode.")]
+    #[nwg_layout_item(layout: grid, row: 12, col: 0, col_span: 2)]
+    ffplay_text: nwg::Label,
+
+    #[nwg_control(range: 0..100)]
+    #[nwg_layout_item(layout: grid, row: 12, col: 2)]
+    ffplay_progress: nwg::ProgressBar,
+
+    #[nwg_control(text: "Download ffplay")]
+    #[nwg_layout_item(layout: grid, row: 12, col: 3)]
+    #[nwg_events(OnButtonClick: [App::install_ffplay])]
+    ffplay_btn: nwg::Button,
 
     #[nwg_control]
     #[nwg_events(OnNotice: [App::on_notice])]
@@ -191,6 +218,7 @@ impl App {
                 nwg::CheckBoxState::Unchecked
             }
         };
+        self.show_ffplay_row(false);
         self.hd.set_check_state(state(settings::flag("hd", true)));
         self.on_top
             .set_check_state(state(settings::flag("on_top", false)));
@@ -242,6 +270,29 @@ impl App {
 
     fn set_status(&self, s: &str) {
         self.status.set_text(s);
+    }
+
+    fn show_ffplay_row(&self, visible: bool) {
+        self.ffplay_text.set_visible(visible);
+        self.ffplay_btn.set_visible(visible);
+        self.ffplay_progress.set_visible(false); // only while downloading
+    }
+
+    /// From the download row or Tools > Install ffplay (to install or update it by hand).
+    fn install_ffplay(&self) {
+        if !self.ffplay_btn.enabled() {
+            return; // already downloading
+        }
+        self.show_ffplay_row(true);
+        self.ffplay_btn.set_enabled(false);
+        self.ffplay_btn.set_text("Downloading…");
+        self.ffplay_progress.set_pos(0);
+        self.ffplay_progress.set_visible(true); // after show_ffplay_row, which hides it
+        self.set_status("Downloading ffplay (about 120 MB, inside the FFmpeg 9.1 essentials zip)…");
+        self.spawn(|send| {
+            let res = player::install_ffplay(&|percent| send(Msg::FfplayProgress(percent)));
+            send(Msg::FfplayInstalled(res));
+        });
     }
 
     fn scan(&self) {
@@ -399,23 +450,53 @@ impl App {
                 }
                 Msg::Status(s) => self.set_status(&s),
                 Msg::Error(e) => {
+                    // Windows couldn't decode the stream and ffplay isn't there: offer the download
+                    if e.contains("ffplay") && player::ffplay_path().is_none() {
+                        self.show_ffplay_row(true);
+                    }
                     self.set_status(&e);
                     nwg::modal_error_message(&self.window, "HikView", &e);
                 }
                 Msg::NeedHevc(r) => self.offer_h264(r),
+                Msg::FfplayProgress(percent) => self.ffplay_progress.set_pos(percent),
+                Msg::FfplayInstalled(res) => {
+                    self.ffplay_btn.set_enabled(true);
+                    self.ffplay_btn.set_text("Download ffplay");
+                    match res {
+                        Ok(path) => {
+                            self.show_ffplay_row(false);
+                            self.set_status(&format!(
+                                "ffplay installed in {}. Click Play again.",
+                                path.display()
+                            ));
+                        }
+                        Err(e) => {
+                            self.ffplay_progress.set_visible(false);
+                            let e = format!("Could not install ffplay: {e}");
+                            self.set_status(&e);
+                            nwg::modal_error_message(&self.window, "HikView", &e);
+                        }
+                    }
+                }
             }
         }
     }
 
     fn play_video(&self) {
-        self.play(false)
+        self.play(false, false)
     }
 
     fn play_audio(&self) {
-        self.play(true)
+        self.play(true, false)
     }
 
-    fn play(&self, audio: bool) {
+    /// Tools menu: sets the selected camera's stream to H.264 on the device, then plays it.
+    fn play_as_h264(&self) {
+        self.play(false, true)
+    }
+
+    /// Plays the selected camera; with `switch`, first sets its stream to H.264 on the device.
+    fn play(&self, audio: bool, switch: bool) {
         let Some((ip, login)) = self.session.borrow().clone() else {
             self.set_status("Connect to a device first.");
             return;
@@ -437,7 +518,7 @@ impl App {
             on_top: self.on_top.check_state() == nwg::CheckBoxState::Checked,
             login,
         };
-        self.start(r, false);
+        self.start(r, switch);
     }
 
     /// Plays `r` on a worker thread; with `switch`, first sets that stream to H.264 on the device.
@@ -472,28 +553,28 @@ impl App {
         });
     }
 
+    /// H.265 with neither Windows' HEVC decoder nor ffplay: Store extension or ffplay download.
     fn offer_h264(&self, r: Req) {
-        let which = if r.sub { "sub stream" } else { "HD stream" };
         let p = nwg::MessageParams {
             title: "HikView: H.265 not supported on this PC",
             content: &format!(
-                "{} sends H.265 video, and this PC has no H.265 decoder.\n\n\
-                 Yes: switch this camera's {which} to H.264 on the device (recommended: plays everywhere, lightest on the PC).\n\n\
-                 No: open the Microsoft Store page for \"HEVC Video Extensions\" instead.\n\n\
-                 (Putting ffplay.exe next to hikview.exe also works.)",
+                "{} sends H.265 video, and this PC has no H.265 decoder. Pick one way to play it:\n\n\
+                 Yes: install Microsoft's \"HEVC Video Extensions\" from the Microsoft Store (plays on the GPU).\n\n\
+                 No: download ffplay (FFmpeg, about 120 MB) into HikView's folder.\n\n\
+                 Then click Play again. (Tools > \"Switch selected camera to H.264\" changes the camera instead.)",
                 r.title
             ),
             buttons: nwg::MessageButtons::YesNoCancel,
             icons: nwg::MessageIcons::Question,
         };
         match nwg::modal_message(&self.window, &p) {
-            nwg::MessageChoice::Yes => self.start(r, true),
-            nwg::MessageChoice::No => {
+            nwg::MessageChoice::Yes => {
                 let _ = std::process::Command::new("explorer.exe")
                     .arg(HEVC_STORE)
                     .spawn();
                 self.set_status("Install HEVC Video Extensions, then click Play again.");
             }
+            nwg::MessageChoice::No => self.install_ffplay(),
             _ => self.set_status(&format!("{}: not played (H.265).", r.title)),
         }
     }
