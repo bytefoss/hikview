@@ -324,6 +324,51 @@ pub fn install_ffplay(progress: &dyn Fn(u32)) -> Result<PathBuf, String> {
     result
 }
 
+pub const REPO_URL: &str = "https://github.com/bytefoss/hikview";
+
+/// The newest release's version ("0.2.1"), read from where GitHub redirects `/releases/latest`.
+pub fn get_latest_version() -> Result<String, String> {
+    let mut curl = Command::new("curl");
+    curl.args(["-fsS", "--proto", "=https", "--max-time", "10", "-o"])
+        .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .args(["-w", "%{redirect_url}"])
+        .arg(format!("{REPO_URL}/releases/latest"))
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    curl.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let res = match curl.output() {
+        Err(e) => Err(format!("could not run curl ({e})")),
+        Ok(out) if !out.status.success() => Err(format!(
+            "could not reach GitHub: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .rsplit_once("/tag/v")
+            .map(|(_, version)| version.trim().to_string())
+            .ok_or_else(|| "GitHub didn't say which release is the latest".to_string()),
+    };
+    log(&format!("update check: {res:?}"));
+    res
+}
+
+/// Whether `latest` ("0.10.0") is a higher version than this build's.
+pub fn is_newer(latest: &str) -> bool {
+    let parse = |v: &str| -> Vec<u32> { v.split('.').map(|n| n.parse().unwrap_or(0)).collect() };
+    parse(latest) > parse(env!("CARGO_PKG_VERSION"))
+}
+
+/// Opens `url` in the default browser (or, for a Store link, the Store app).
+pub fn open_url(url: &str) {
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = Command::new(opener).arg(url).spawn();
+}
+
 fn fallback(
     h265: bool,
     title: &str,
@@ -927,5 +972,13 @@ mod tests {
         let d = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3];
         let n = super::split_annexb(&d);
         assert_eq!(n, vec![&d[0..6], &d[6..11], &d[11..]]);
+    }
+
+    #[test]
+    fn is_newer_compares_numbers() {
+        assert!(super::is_newer("99.0.0"));
+        assert!(!super::is_newer(env!("CARGO_PKG_VERSION")));
+        assert!(!super::is_newer("0.0.1"));
+        assert!(super::is_newer("0.10.0")); // a number compare, not text ("0.10" < "0.2")
     }
 }

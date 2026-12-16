@@ -37,6 +37,10 @@ on the GPU (on Windows, a 1080p stream costs about 2% of one CPU core).
   The key format is detected automatically.
 - **Saved logins** are encrypted with Windows DPAPI on Windows (only your Windows account on this PC
   can read them) and kept in the system keychain on macOS and Linux.
+- **Update check**: at start, HikView asks GitHub for the latest release (one request, nothing
+  sent about you). If there's a newer version it offers to open the download page, and it asks
+  only once per release. **Help → Check for updates…** (the **HikView** menu on macOS) checks any
+  time; **About HikView** shows the version and a link to this repo.
 
 ## How video is played
 
@@ -158,7 +162,7 @@ files and attaches them to a draft release (`release.yml`); write the notes and 
 | `src/audio.rs` | Audio output: WASAPI (Windows), AudioQueue (macOS), ffplay (Linux) |
 | `src/aac.rs` | AAC over RTP (RFC 3640) through Windows' AAC decoder, or symphonia on macOS/Linux |
 | `src/settings.rs` | App data folder, remembered options and window positions |
-| `src/player.rs` | One camera session; ffplay (fallback on Windows and macOS, the player on Linux) |
+| `src/player.rs` | One camera session; ffplay (fallback on Windows and macOS, the player on Linux); update check |
 | `src/store.rs` | Saved logins: DPAPI on Windows, the OS keychain on macOS/Linux |
 | `src/gui.rs` | The Windows window (native-windows-gui) |
 | `src/gui_mac.rs` | The macOS window (AppKit, through objc2) |

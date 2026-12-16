@@ -24,6 +24,10 @@ enum Msg {
     Error(String),
     FfplayProgress(u32),
     FfplayInstalled(Result<std::path::PathBuf, String>),
+    Update {
+        is_manual: bool,
+        res: Result<String, String>,
+    },
 }
 
 /// The window's widgets and what they show. Lives on the GTK thread (see `APP`).
@@ -285,6 +289,63 @@ impl App {
         dialog.present();
     }
 
+    /// Help > Check for updates: always answers, unlike the quiet check at startup.
+    fn check_updates(&self) {
+        self.set_status("Checking for updates…");
+        spawn(|send| {
+            send(Msg::Update {
+                is_manual: true,
+                res: player::get_latest_version(),
+            })
+        });
+    }
+
+    /// Asks whether to open the download page for `latest`; No skips that release at startup.
+    fn offer_update(&self, latest: &str) {
+        let dialog = gtk::MessageDialog::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .message_type(gtk::MessageType::Info)
+            .buttons(gtk::ButtonsType::YesNo)
+            .text(format!("HikView {latest} is available"))
+            .secondary_text(format!(
+                "You have {}. Open the download page?",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build();
+        let latest = latest.to_string();
+        dialog.connect_response(move |d, response| {
+            if response == gtk::ResponseType::Yes {
+                player::open_url(&format!("{}/releases/latest", player::REPO_URL));
+            } else {
+                settings::set("skipped_version", &latest);
+            }
+            d.close();
+        });
+        dialog.present();
+    }
+
+    fn show_about(&self) {
+        let dialog = gtk::AboutDialog::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .program_name("HikView")
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments("ByteFOSS")
+            .website(player::REPO_URL)
+            .website_label("github.com/bytefoss/hikview")
+            .license_type(gtk::License::MitX11)
+            .build();
+        // the largest image from res/hikview.ico (gdk-pixbuf can't read PNG-in-ICO)
+        let loader = gtk::gdk_pixbuf::PixbufLoader::new();
+        let is_loaded =
+            loader.write(include_bytes!("../res/hikview.png")).is_ok() && loader.close().is_ok();
+        if let Some(icon) = loader.pixbuf().filter(|_| is_loaded) {
+            dialog.set_logo(Some(&gtk::gdk::Texture::for_pixbuf(&icon)));
+        }
+        dialog.present();
+    }
+
     /// From the download row or Tools > Install ffplay (to install or update it by hand).
     fn install_ffplay(&self) {
         if !self.ffplay_btn.is_sensitive() {
@@ -433,6 +494,40 @@ impl App {
                     }
                 }
             }
+            Msg::Update { is_manual, res } => match res {
+                Ok(latest) if player::is_newer(&latest) => {
+                    if is_manual {
+                        self.set_status(&format!("HikView {latest} is available."));
+                    }
+                    // the startup check asks once per release
+                    if is_manual || settings::get("skipped_version").as_deref() != Some(&latest) {
+                        self.offer_update(&latest);
+                    }
+                }
+                Ok(_) if is_manual => {
+                    let s = format!(
+                        "You have the latest version ({}).",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    self.set_status(&s);
+                    let dialog = gtk::MessageDialog::builder()
+                        .transient_for(&self.window)
+                        .modal(true)
+                        .message_type(gtk::MessageType::Info)
+                        .buttons(gtk::ButtonsType::Ok)
+                        .text("HikView is up to date")
+                        .secondary_text(&s)
+                        .build();
+                    dialog.connect_response(|d, _| d.close());
+                    dialog.present();
+                }
+                Err(e) if is_manual => {
+                    let e = format!("Could not check for updates: {e}");
+                    self.set_status(&e);
+                    self.show_error(&e);
+                }
+                _ => {} // the startup check stays quiet when offline or up to date
+            },
         }
     }
 }
@@ -528,10 +623,24 @@ fn build_window(gtk_app: &gtk::Application) {
         with_app(|app| app.install_ffplay());
     });
     gtk_app.add_action(&install_action);
+    let updates_action = gtk::gio::SimpleAction::new("check-updates", None);
+    updates_action.connect_activate(|_, _| {
+        with_app(|app| app.check_updates());
+    });
+    gtk_app.add_action(&updates_action);
+    let about_action = gtk::gio::SimpleAction::new("about", None);
+    about_action.connect_activate(|_, _| {
+        with_app(|app| app.show_about());
+    });
+    gtk_app.add_action(&about_action);
     let tools_menu = gtk::gio::Menu::new();
     tools_menu.append(Some("Install ffplay…"), Some("app.install-ffplay"));
+    let help_menu = gtk::gio::Menu::new();
+    help_menu.append(Some("Check for updates…"), Some("app.check-updates"));
+    help_menu.append(Some("About HikView"), Some("app.about"));
     let menu_bar = gtk::gio::Menu::new();
     menu_bar.append_submenu(Some("Tools"), &tools_menu);
+    menu_bar.append_submenu(Some("Help"), &help_menu);
     gtk_app.set_menubar(Some(&menu_bar));
     window.set_show_menubar(true);
     scan_btn.connect_clicked(|_| {
@@ -589,6 +698,12 @@ fn build_window(gtk_app: &gtk::Application) {
 
     with_app(|app| {
         app.scan();
+        spawn(|send| {
+            send(Msg::Update {
+                is_manual: false,
+                res: player::get_latest_version(),
+            })
+        });
         // reopen the last device if its login was saved
         if let Some(ip) = settings::get("last_ip") {
             app.ip.set_text(&ip);

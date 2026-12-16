@@ -23,6 +23,10 @@ enum Msg {
     NeedHevc(Req),
     FfplayProgress(u32),
     FfplayInstalled(Result<std::path::PathBuf, String>),
+    Update {
+        is_manual: bool,
+        res: Result<String, String>,
+    },
 }
 
 /// Microsoft Store page of "HEVC Video Extensions".
@@ -54,6 +58,17 @@ pub struct App {
     #[nwg_control(parent: tools_menu, text: "Switch selected camera to H.264 and play")]
     #[nwg_events(OnMenuItemSelected: [App::play_as_h264])]
     switch_h264_item: nwg::MenuItem,
+
+    #[nwg_control(parent: window, text: "&Help")]
+    help_menu: nwg::Menu,
+
+    #[nwg_control(parent: help_menu, text: "Check for updates…")]
+    #[nwg_events(OnMenuItemSelected: [App::check_updates])]
+    check_updates_item: nwg::MenuItem,
+
+    #[nwg_control(parent: help_menu, text: "About HikView")]
+    #[nwg_events(OnMenuItemSelected: [App::show_about])]
+    about_item: nwg::MenuItem,
 
     #[nwg_layout(parent: window, spacing: 4, margin: [8, 8, 8, 8])]
     grid: nwg::GridLayout,
@@ -229,6 +244,12 @@ impl App {
         self.on_top
             .set_check_state(state(settings::flag("on_top", false)));
         self.scan();
+        self.spawn(|send| {
+            send(Msg::Update {
+                is_manual: false,
+                res: player::get_latest_version(),
+            })
+        });
         // reopen the last device if its login was saved
         if let Some(ip) = settings::get("last_ip") {
             self.ip.set_text(&ip);
@@ -273,6 +294,33 @@ impl App {
             );
         } else {
             self.set_status("H.265 cameras will play with ffplay.");
+        }
+    }
+
+    /// Help > Check for updates: always answers, unlike the quiet check at startup.
+    fn check_updates(&self) {
+        self.set_status("Checking for updates…");
+        self.spawn(|send| {
+            send(Msg::Update {
+                is_manual: true,
+                res: player::get_latest_version(),
+            })
+        });
+    }
+
+    fn show_about(&self) {
+        let p = nwg::MessageParams {
+            title: "About HikView",
+            content: &format!(
+                "HikView {}\nByteFOSS\n\n{}\n\nOpen the project page?",
+                env!("CARGO_PKG_VERSION"),
+                player::REPO_URL
+            ),
+            buttons: nwg::MessageButtons::YesNo,
+            icons: nwg::MessageIcons::Info,
+        };
+        if nwg::modal_message(&self.window, &p) == nwg::MessageChoice::Yes {
+            player::open_url(player::REPO_URL);
         }
     }
 
@@ -501,6 +549,45 @@ impl App {
                         }
                     }
                 }
+                Msg::Update { is_manual, res } => match res {
+                    Ok(latest) if player::is_newer(&latest) => {
+                        if is_manual {
+                            self.set_status(&format!("HikView {latest} is available."));
+                        }
+                        // the startup check asks once per release
+                        if is_manual || settings::get("skipped_version").as_deref() != Some(&latest)
+                        {
+                            let p = nwg::MessageParams {
+                                title: "HikView update",
+                                content: &format!(
+                                    "HikView {latest} is available (you have {}).\n\nOpen the download page?",
+                                    env!("CARGO_PKG_VERSION")
+                                ),
+                                buttons: nwg::MessageButtons::YesNo,
+                                icons: nwg::MessageIcons::Info,
+                            };
+                            if nwg::modal_message(&self.window, &p) == nwg::MessageChoice::Yes {
+                                player::open_url(&format!("{}/releases/latest", player::REPO_URL));
+                            } else {
+                                settings::set("skipped_version", &latest);
+                            }
+                        }
+                    }
+                    Ok(_) if is_manual => {
+                        let s = format!(
+                            "You have the latest version ({}).",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        self.set_status(&s);
+                        nwg::modal_info_message(&self.window, "HikView update", &s);
+                    }
+                    Err(e) if is_manual => {
+                        let e = format!("Could not check for updates: {e}");
+                        self.set_status(&e);
+                        nwg::modal_error_message(&self.window, "HikView update", &e);
+                    }
+                    _ => {} // the startup check stays quiet when offline or up to date
+                },
             }
         }
     }
@@ -592,9 +679,7 @@ impl App {
         };
         match nwg::modal_message(&self.window, &p) {
             nwg::MessageChoice::Yes => {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(HEVC_STORE)
-                    .spawn();
+                player::open_url(HEVC_STORE);
                 self.set_status("Install HEVC Video Extensions, then click Play again.");
             }
             nwg::MessageChoice::No => self.install_ffplay(),

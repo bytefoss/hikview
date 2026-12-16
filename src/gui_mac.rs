@@ -27,6 +27,10 @@ enum Msg {
     Error(String),
     FfplayProgress(u32),
     FfplayInstalled(Result<std::path::PathBuf, String>),
+    Update {
+        is_manual: bool,
+        res: Result<String, String>,
+    },
 }
 
 /// The window's controls and what they show. Lives on the main thread (see `APP`).
@@ -106,6 +110,16 @@ define_class!(
         #[unsafe(method(installFfplay:))]
         fn install_ffplay(&self, _sender: Option<&AnyObject>) {
             with_app(|app| app.install_ffplay());
+        }
+
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            with_app(|app| app.check_updates());
+        }
+
+        #[unsafe(method(about:))]
+        fn about(&self, _sender: Option<&AnyObject>) {
+            show_about();
         }
 
         #[unsafe(method(saveOptions:))]
@@ -357,6 +371,41 @@ impl App {
         alert.beginSheetModalForWindow_completionHandler(&self.window, None);
     }
 
+    /// HikView > Check for Updates: always answers, unlike the quiet check at startup.
+    fn check_updates(&self) {
+        self.set_status("Checking for updates…");
+        spawn(|send| {
+            send(Msg::Update {
+                is_manual: true,
+                res: player::get_latest_version(),
+            })
+        });
+    }
+
+    /// Asks whether to open the download page for `latest`; No skips that release at startup.
+    fn offer_update(&self, latest: &str) {
+        let alert = NSAlert::new(self.mtm);
+        unsafe {
+            alert.setIcon(
+                NSApplication::sharedApplication(self.mtm)
+                    .applicationIconImage()
+                    .as_deref(),
+            )
+        };
+        alert.setMessageText(&ns(&format!("HikView {latest} is available")));
+        alert.setInformativeText(&ns(&format!(
+            "You have {}. Open the download page?",
+            env!("CARGO_PKG_VERSION")
+        )));
+        alert.addButtonWithTitle(&ns("Download"));
+        alert.addButtonWithTitle(&ns("Not now"));
+        if alert.runModal() == NSAlertFirstButtonReturn {
+            player::open_url(&format!("{}/releases/latest", player::REPO_URL));
+        } else {
+            settings::set("skipped_version", latest);
+        }
+    }
+
     /// From the download row or the HikView menu (to install or update it by hand).
     fn install_ffplay(&self) {
         if !self.ffplay_btn.isEnabled() {
@@ -492,6 +541,41 @@ impl App {
                     }
                 }
             }
+            Msg::Update { is_manual, res } => match res {
+                Ok(latest) if player::is_newer(&latest) => {
+                    if is_manual {
+                        self.set_status(&format!("HikView {latest} is available."));
+                    }
+                    // the startup check asks once per release
+                    if is_manual || settings::get("skipped_version").as_deref() != Some(&latest) {
+                        self.offer_update(&latest);
+                    }
+                }
+                Ok(_) if is_manual => {
+                    let s = format!(
+                        "You have the latest version ({}).",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    self.set_status(&s);
+                    let alert = NSAlert::new(self.mtm);
+                    unsafe {
+                        alert.setIcon(
+                            NSApplication::sharedApplication(self.mtm)
+                                .applicationIconImage()
+                                .as_deref(),
+                        )
+                    };
+                    alert.setMessageText(&ns("HikView is up to date"));
+                    alert.setInformativeText(&ns(&s));
+                    alert.beginSheetModalForWindow_completionHandler(&self.window, None);
+                }
+                Err(e) if is_manual => {
+                    let e = format!("Could not check for updates: {e}");
+                    self.set_status(&e);
+                    self.show_error(&e);
+                }
+                _ => {} // the startup check stays quiet when offline or up to date
+            },
         }
     }
 }
@@ -565,7 +649,45 @@ fn row(views: &[&NSView], mtm: MainThreadMarker) -> Retained<NSStackView> {
     row
 }
 
-/// The app menu (Install ffplay, Quit) and an Edit menu, so ⌘Q and copy/paste in the text fields work.
+/// AppKit's About panel with the version, "ByteFOSS" and a link to the repo.
+fn show_about() {
+    let mtm = MainThreadMarker::new().expect("menus run on the main thread");
+    let credits =
+        NSMutableAttributedString::from_nsstring(&ns(&format!("ByteFOSS\n{}", player::REPO_URL)));
+    let link_start = "ByteFOSS\n".len();
+    if let Some(url) = NSURL::URLWithString(&ns(player::REPO_URL)) {
+        unsafe {
+            credits.addAttribute_value_range(
+                NSLinkAttributeName,
+                &url,
+                NSRange::new(link_start, player::REPO_URL.len()),
+            )
+        };
+    }
+    let ns_app = NSApplication::sharedApplication(mtm);
+    // name and icon given explicitly: without an app bundle AppKit shows "hikview" and a folder
+    let mut keys = unsafe {
+        vec![
+            NSAboutPanelOptionApplicationName,
+            NSAboutPanelOptionApplicationVersion,
+            NSAboutPanelOptionCredits,
+        ]
+    };
+    let name = ns("HikView");
+    let version = ns(env!("CARGO_PKG_VERSION"));
+    let mut values = vec![as_any(&*name), as_any(&*version), as_any(&*credits)];
+    let icon = ns_app.applicationIconImage();
+    if let Some(icon) = &icon {
+        keys.push(unsafe { NSAboutPanelOptionApplicationIcon });
+        values.push(as_any(&**icon));
+    }
+    let options = NSDictionary::from_slices(&keys, &values);
+    unsafe { ns_app.orderFrontStandardAboutPanelWithOptions(&options) };
+    #[allow(deprecated)]
+    ns_app.activateIgnoringOtherApps(true);
+}
+
+/// The app menu (About, Check for Updates, Install ffplay, Quit) and an Edit menu, so ⌘Q and copy/paste in the text fields work.
 fn build_menu(app: &NSApplication, mtm: MainThreadMarker) {
     let item = |title: &str, action: objc2::runtime::Sel, key: &str| unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -588,6 +710,9 @@ fn build_menu(app: &NSApplication, mtm: MainThreadMarker) {
     bar.addItem(&submenu(
         "HikView",
         &[
+            item("About HikView", sel!(about:), ""),
+            item("Check for Updates…", sel!(checkForUpdates:), ""),
+            NSMenuItem::separatorItem(mtm),
             item("Install ffplay…", sel!(installFfplay:), ""),
             NSMenuItem::separatorItem(mtm),
             item("Quit HikView", sel!(terminate:), "q"),
@@ -761,6 +886,12 @@ pub fn run() {
 
     with_app(|app| {
         app.scan();
+        spawn(|send| {
+            send(Msg::Update {
+                is_manual: false,
+                res: player::get_latest_version(),
+            })
+        });
         // reopen the last device if its login was saved
         if let Some(ip) = settings::get("last_ip") {
             app.ip.setStringValue(&ns(&ip));
