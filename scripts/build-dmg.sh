@@ -33,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>HikView</string>
   <key>CFBundleDisplayName</key><string>HikView</string>
-  <key>CFBundleIdentifier</key><string>io.github.bytefoss.HikView</string>
+  <key>CFBundleIdentifier</key><string>com.bytefoss.HikView</string>
   <key>CFBundleExecutable</key><string>HikView</string>
   <key>CFBundleIconFile</key><string>HikView</string>
   <key>CFBundlePackageType</key><string>APPL</string>
