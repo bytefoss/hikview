@@ -3,14 +3,26 @@
 mod aac;
 mod audio;
 mod depack;
+#[cfg(windows)]
+mod gui;
+#[cfg(target_os = "macos")]
+#[path = "gui_mac.rs"]
+mod gui;
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "gui_gtk.rs"]
 mod gui;
 mod net;
 mod player;
 mod settings;
 mod store;
+#[cfg(windows)]
+mod video;
+#[cfg(target_os = "macos")]
+#[path = "video_mac.rs"]
 mod video;
 
 fn main() {
+    #[cfg(windows)]
     player::init_job();
     let a: Vec<String> = std::env::args().collect();
     // Developer check: `hikview --play-file clip.h264` plays a raw stream through the same output path.

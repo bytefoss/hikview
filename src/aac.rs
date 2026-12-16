@@ -1,8 +1,12 @@
-//! AAC camera audio: RTP (RFC 3640, AAC-hbr) -> access units -> Windows' AAC decoder -> 16-bit mono PCM.
+//! AAC camera audio: RTP (RFC 3640, AAC-hbr) -> access units -> AAC decoder -> 16-bit mono PCM.
+//! The decoder is Windows' own on Windows, symphonia's (AAC-LC) on macOS and Linux.
 
 use crate::net::Track;
+#[cfg(windows)]
 use crate::video::find_mft;
+#[cfg(windows)]
 use std::mem::ManuallyDrop;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::*;
 
 /// Splits an RFC 3640 payload into AAC access units (AU-headers of `size_len` + `index_len` bits).
@@ -36,6 +40,7 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(windows)]
 pub struct Aac {
     dec: IMFTransform,
     chans: u32,
@@ -43,6 +48,15 @@ pub struct Aac {
     size_len: u32,
     index_len: u32,
     out_size: u32,
+}
+
+#[cfg(not(windows))]
+pub struct Aac {
+    dec: symphonia::default::codecs::AacDecoder,
+    pub rate: u32,
+    size_len: u32,
+    index_len: u32,
+    decoded: Vec<i16>,
 }
 
 impl Aac {
@@ -59,6 +73,16 @@ impl Aac {
         )
     }
 
+    /// Decodes one RTP payload; appends mono PCM to `pcm`.
+    pub fn feed(&mut self, payload: &[u8], pcm: &mut Vec<i16>) {
+        for au in split_aus(payload, self.size_len, self.index_len) {
+            self.decode(au, pcm);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Aac {
     pub fn with_config(
         asc: &[u8],
         rate: u32,
@@ -136,13 +160,6 @@ impl Aac {
         Err("AAC decoder has no 16-bit output".into())
     }
 
-    /// Decodes one RTP payload; appends mono PCM to `pcm`.
-    pub fn feed(&mut self, payload: &[u8], pcm: &mut Vec<i16>) {
-        for au in split_aus(payload, self.size_len, self.index_len) {
-            self.decode(au, pcm);
-        }
-    }
-
     pub fn decode(&mut self, au: &[u8], pcm: &mut Vec<i16>) {
         unsafe {
             let Ok(buf) = MFCreateMemoryBuffer(au.len() as u32) else {
@@ -204,6 +221,56 @@ impl Aac {
     }
 }
 
+#[cfg(not(windows))]
+impl Aac {
+    pub fn with_config(
+        asc: &[u8],
+        rate: u32,
+        _chans: u32,
+        size_len: u32,
+        index_len: u32,
+    ) -> Result<Aac, String> {
+        use symphonia::core::codecs::audio::{
+            AudioCodecParameters, AudioDecoderOptions, well_known::CODEC_ID_AAC,
+        };
+        let mut params = AudioCodecParameters::new();
+        params.for_codec(CODEC_ID_AAC).with_sample_rate(rate);
+        params.extra_data = Some(asc.into()); // the decoder reads rate and channels from the ASC
+        let dec = symphonia::default::codecs::AacDecoder::try_new(
+            &params,
+            &AudioDecoderOptions::default(),
+        )
+        .map_err(|e| format!("AAC decoder: {e}"))?;
+        Ok(Aac {
+            dec,
+            rate,
+            size_len,
+            index_len,
+            decoded: vec![],
+        })
+    }
+
+    pub fn decode(&mut self, au: &[u8], pcm: &mut Vec<i16>) {
+        use symphonia::core::codecs::audio::AudioDecoder;
+        use symphonia::core::packet::PacketRef;
+        let packet = PacketRef::new(0, 0.into(), 0u32.into(), au);
+        let Ok(buf) = self.dec.decode_ref(&packet) else {
+            return; // corrupt or unexpected frame: skip it
+        };
+        self.rate = buf.spec().rate();
+        let chans = buf.spec().channels().count().max(1);
+        buf.copy_to_vec_interleaved(&mut self.decoded);
+        match chans {
+            1 => pcm.extend_from_slice(&self.decoded),
+            n => pcm.extend(
+                self.decoded
+                    .chunks_exact(n)
+                    .map(|f| (f.iter().map(|&x| x as i32).sum::<i32>() / n as i32) as i16),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,13 +282,14 @@ mod tests {
         assert_eq!(split_aus(&p, 13, 3), vec![&[1u8, 2, 3][..], &[4, 5]]);
     }
 
-    /// Decodes a real AAC clip (ffmpeg-made, ADTS framing stripped) through Windows' decoder.
+    /// Decodes a real AAC clip (ffmpeg-made, ADTS framing stripped) through the platform's decoder.
     #[test]
-    fn decodes_aac_with_windows() {
+    fn decodes_aac() {
         let Ok(adts) = std::fs::read(std::env::var("HIKVIEW_AAC_TEST").unwrap_or_default()) else {
             eprintln!("skipped: set HIKVIEW_AAC_TEST to an ADTS .aac file");
             return;
         };
+        #[cfg(windows)]
         crate::video::mf_startup();
         let (prof, fi, ch) = (
             (adts[2] >> 6) + 1,

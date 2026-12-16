@@ -1,13 +1,25 @@
-//! Small `key=value` settings file: %APPDATA%\HikView\settings.txt (no secrets here; logins live in store.rs).
+//! Small `key=value` settings file: settings.txt in `app_dir()` (no secrets here; logins live in store.rs).
 
 use std::path::PathBuf;
 
+/// Where HikView keeps its files: %APPDATA%\HikView on Windows,
+/// ~/Library/Application Support/HikView on macOS, $XDG_CONFIG_HOME/hikview (~/.config/hikview) on Linux.
+pub fn app_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return Some(PathBuf::from(std::env::var_os("APPDATA")?).join("HikView"));
+    }
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    if cfg!(target_os = "macos") {
+        return Some(home.join("Library/Application Support/HikView"));
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    Some(config.join("hikview"))
+}
+
 fn path() -> Option<PathBuf> {
-    Some(
-        PathBuf::from(std::env::var_os("APPDATA")?)
-            .join("HikView")
-            .join("settings.txt"),
-    )
+    Some(app_dir()?.join("settings.txt"))
 }
 
 fn all() -> Vec<(String, String)> {
