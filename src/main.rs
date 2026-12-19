@@ -20,6 +20,8 @@ mod video;
 #[cfg(target_os = "macos")]
 #[path = "video_mac.rs"]
 mod video;
+#[cfg(any(windows, target_os = "macos"))]
+mod zoom;
 
 fn main() {
     #[cfg(windows)]

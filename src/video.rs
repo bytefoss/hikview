@@ -2,8 +2,11 @@
 //! (NV12 -> BGRA, scaling, letterbox) -> a flip-model swap chain in a plain Win32 window.
 //! Each camera owns its window, device and decoder on its own thread.
 
+use crate::zoom::{MINIMAP_SECS, Zoom};
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::sync::Once;
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -13,6 +16,7 @@ use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
@@ -83,6 +87,41 @@ pub fn find_mft(
 
 // ───────────────────────────── window ─────────────────────────────
 
+// One camera window per thread, so its zoom state is per thread too.
+thread_local! {
+    static ZOOM: Cell<Zoom> = Cell::default();
+    /// Where the picture was last drawn in the window (client pixels), to map the mouse.
+    static PICTURE: Cell<RECT> = Cell::default();
+    /// Mouse position at the last drag step while the left button is held.
+    static DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// Last zoom or pan, to show the minimap for a moment after it.
+    static CHANGED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn mouse_xy(lp: LPARAM) -> (i32, i32) {
+    (
+        (lp.0 & 0xFFFF) as i16 as i32,
+        (lp.0 >> 16 & 0xFFFF) as i16 as i32,
+    )
+}
+
+/// Mouse position (client pixels) as fractions of the shown picture.
+fn picture_uv((x, y): (i32, i32)) -> (f64, f64) {
+    let p = PICTURE.get();
+    let (w, h) = (
+        (p.right - p.left).max(1) as f64,
+        (p.bottom - p.top).max(1) as f64,
+    );
+    ((x - p.left) as f64 / w, (y - p.top) as f64 / h)
+}
+
+fn update_zoom(f: impl FnOnce(&mut Zoom)) {
+    let mut z = ZOOM.get();
+    f(&mut z);
+    ZOOM.set(z);
+    CHANGED.set(Some(Instant::now()));
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -103,6 +142,55 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
+            WM_MOUSEWHEEL => {
+                let notches = (wp.0 >> 16) as i16 as f64 / 120.0;
+                let (x, y) = mouse_xy(lp); // screen coordinates
+                let mut pt = POINT { x, y };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                let (u, v) = picture_uv((pt.x, pt.y));
+                update_zoom(|z| z.zoom_at(1.25f64.powf(notches), u, v));
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                DRAG.set(Some(mouse_xy(lp)));
+                SetCapture(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if let Some((x0, y0)) = DRAG.get() {
+                    let (x, y) = mouse_xy(lp);
+                    let (u0, v0) = picture_uv((x0, y0));
+                    let (u, v) = picture_uv((x, y));
+                    update_zoom(|z| z.pan(u - u0, v - v0));
+                    DRAG.set(Some((x, y)));
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                DRAG.set(None);
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                update_zoom(|z| *z = Zoom::default());
+                LRESULT(0)
+            }
+            // + / - zoom around the middle, 0 shows the whole picture
+            WM_KEYDOWN if matches!(wp.0, 0xBB | 0x6B) => {
+                update_zoom(|z| z.zoom_at(1.25, 0.5, 0.5));
+                LRESULT(0)
+            }
+            WM_KEYDOWN if matches!(wp.0, 0xBD | 0x6D) => {
+                update_zoom(|z| z.zoom_at(0.8, 0.5, 0.5));
+                LRESULT(0)
+            }
+            WM_KEYDOWN if matches!(wp.0, 0x30 | 0x60) => {
+                update_zoom(|z| *z = Zoom::default());
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
@@ -118,6 +206,8 @@ pub fn create_window(
     pos: Option<RECT>,
 ) -> R<HWND> {
     static REG: Once = Once::new();
+    ZOOM.set(Zoom::default());
+    CHANGED.set(None);
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None).map_err(e("GetModuleHandle"))?.into();
         REG.call_once(|| {
@@ -216,6 +306,9 @@ pub fn close_window(hwnd: HWND) {
 pub struct Video {
     hwnd: HWND,
     _device: ID3D11Device,
+    ctx: ID3D11DeviceContext1,
+    /// The back buffer as a render target, for the minimap.
+    rtv: Option<ID3D11RenderTargetView>,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     swap: IDXGISwapChain1,
@@ -330,6 +423,8 @@ impl Video {
                 hwnd,
                 vdev: device.cast().map_err(e("video device"))?,
                 vctx: ctx.cast().map_err(e("video context"))?,
+                ctx: ctx.cast().map_err(e("device context"))?,
+                rtv: None,
                 _device: device,
                 swap,
                 dec,
@@ -464,6 +559,7 @@ impl Video {
             }
             if (cw, ch) != self.client {
                 self.out_view = None;
+                self.rtv = None;
                 self.swap
                     .ResizeBuffers(0, cw, ch, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))
                     .map_err(e("resize"))?;
@@ -588,6 +684,15 @@ impl Video {
                 right: (cw as i32 - dw) / 2 + dw,
                 bottom: (ch as i32 - dh) / 2 + dh,
             };
+            PICTURE.set(dst);
+            // digital zoom: draw only the visible part of the frame into the same box
+            let (x0, y0, w) = ZOOM.get().view();
+            let src = RECT {
+                left: self.crop.left + (x0 * sw as f64) as i32,
+                top: self.crop.top + (y0 * sh as f64) as i32,
+                right: self.crop.left + ((x0 + w) * sw as f64).ceil() as i32,
+                bottom: self.crop.top + ((y0 + w) * sh as f64).ceil() as i32,
+            };
             let target = RECT {
                 left: 0,
                 top: 0,
@@ -595,7 +700,7 @@ impl Video {
                 bottom: ch as i32,
             };
             self.vctx
-                .VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&self.crop));
+                .VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src));
             self.vctx
                 .VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst));
             self.vctx
@@ -611,12 +716,71 @@ impl Video {
                 .VideoProcessorBlt(vp, self.out_view.as_ref().unwrap(), 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             r.map_err(e("draw"))?;
+            if CHANGED
+                .get()
+                .is_some_and(|t| t.elapsed().as_secs_f64() < MINIMAP_SECS)
+            {
+                self.draw_minimap(dst)?;
+            }
             // 0 = don't wait for vsync: after a stall, queued frames catch up at once
             self.swap
                 .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .map_err(e("present"))?;
             self.frames += 1;
+        }
+        Ok(())
+    }
+
+    /// Draws the minimap over the picture `pic`: a dark box for the whole picture with a red
+    /// outline around the part being shown.
+    fn draw_minimap(&mut self, pic: RECT) -> R<()> {
+        unsafe {
+            if self.rtv.is_none() {
+                let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(e("back buffer"))?;
+                let mut v = None;
+                self._device
+                    .CreateRenderTargetView(&back, None, Some(&mut v))
+                    .map_err(e("render target"))?;
+                self.rtv = v;
+            }
+            let rtv = self.rtv.as_ref().unwrap();
+            let (pw, ph) = ((pic.right - pic.left) as f64, (pic.bottom - pic.top) as f64);
+            let (outer, inner) = ZOOM.get().minimap(pw, ph);
+            let px = |b: [f64; 4]| RECT {
+                left: pic.left + b[0].round() as i32,
+                top: pic.top + b[1].round() as i32,
+                right: pic.left + (b[0] + b[2]).round() as i32,
+                bottom: pic.top + (b[1] + b[3]).round() as i32,
+            };
+            let frame = |r: RECT, t: i32| {
+                [
+                    RECT {
+                        bottom: r.top + t,
+                        ..r
+                    },
+                    RECT {
+                        top: r.bottom - t,
+                        ..r
+                    },
+                    RECT {
+                        right: r.left + t,
+                        ..r
+                    },
+                    RECT {
+                        left: r.right - t,
+                        ..r
+                    },
+                ]
+            };
+            let (o, i) = (px(outer), px(inner));
+            self.ctx
+                .ClearView(rtv, &[0.08, 0.08, 0.08, 1.0], Some(&[o]));
+            self.ctx
+                .ClearView(rtv, &[0.6, 0.6, 0.6, 1.0], Some(&frame(o, 1)));
+            // Hikvision red, as in the app icon
+            self.ctx
+                .ClearView(rtv, &[0.84, 0.09, 0.12, 1.0], Some(&frame(i, 2)));
         }
         Ok(())
     }

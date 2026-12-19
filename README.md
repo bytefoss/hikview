@@ -27,6 +27,11 @@ on the GPU (on Windows, a 1080p stream costs about 2% of one CPU core).
 - **Lists cameras** through ISAPI, with signal / online status.
 - **Plays live** over RTSP (TCP): one window per camera, main or sub stream, optional always-on-top.
   Double-click toggles maximize, and Esc closes the window.
+- **Digital zoom** (Windows and macOS): the mouse wheel (or a trackpad pinch on a Mac) zooms in
+  up to 8× around the cursor, dragging pans, and right-click or `0` shows the whole picture again
+  (`+` / `-` zoom too). While you zoom or pan, a minimap in the top-right corner shows which part
+  of the picture you're looking at. It enlarges the camera's pixels, so it's sharpest on the HD stream.
+  ffplay windows (Linux, and the fallback elsewhere) can't zoom.
 - **Audio** in G.711 µ-law / A-law or AAC (AAC decoded by Windows itself, or by HikView on macOS and Linux).
 - **Reconnects on its own** if the network or the device drops: the window stays open, shows
   "reconnecting…" and picks the stream back up (retrying after 2 s, then up to every 30 s).

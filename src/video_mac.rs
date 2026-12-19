@@ -4,14 +4,20 @@
 //! touches AppKit runs on the main thread.
 
 use crate::player::RECT;
+use crate::zoom::{MINIMAP_SECS, Zoom};
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::*;
 use objc2_av_foundation::{AVQueuedSampleBufferRenderingStatus, AVSampleBufferDisplayLayer};
-use objc2_core_foundation::{CFMutableDictionary, CFRetained, kCFBooleanTrue};
+use objc2_core_foundation::{CFMutableDictionary, CFRetained, CGAffineTransform, kCFBooleanTrue};
+use objc2_core_graphics::CGColor;
 use objc2_core_media::*;
 use objc2_foundation::*;
+use objc2_quartz_core::{CALayer, CATransaction};
+use std::cell::Cell;
 use std::ptr::{NonNull, null, null_mut};
 
 type R<T> = Result<T, String>;
@@ -55,7 +61,9 @@ define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "HikViewVideoView"]
+    #[ivars = ViewState]
     /// The window's content: Esc closes the window, a double-click zooms it (as on Windows).
+    /// Wheel or pinch zooms the picture, dragging pans it, right-click or 0 shows all of it.
     struct VideoView;
 
     impl VideoView {
@@ -70,6 +78,14 @@ define_class!(
                 if let Some(window) = self.window() {
                     window.performClose(None);
                 }
+                return;
+            }
+            let key = event.charactersIgnoringModifiers().map(|k| k.to_string());
+            match key.as_deref() {
+                Some("+" | "=") => self.update(|z| z.zoom_at(1.25, 0.5, 0.5)),
+                Some("-") => self.update(|z| z.zoom_at(0.8, 0.5, 0.5)),
+                Some("0") => self.update(|z| *z = Zoom::default()),
+                _ => {}
             }
         }
 
@@ -80,6 +96,46 @@ define_class!(
                     window.zoom(None);
                 }
             }
+            self.ivars().last.set(self.uv(event));
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let (u0, v0) = self.ivars().last.get();
+            let (u, v) = self.uv(event);
+            self.update(|z| z.pan(u - u0, v - v0));
+            self.ivars().last.set((u, v));
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            self.update(|z| *z = Zoom::default());
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            // trackpads report pixels, mouse wheels report lines
+            let step = if event.hasPreciseScrollingDeltas() { 0.01 } else { 0.2 };
+            let (u, v) = self.uv(event);
+            self.update(|z| z.zoom_at((event.scrollingDeltaY() * step).exp(), u, v));
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify(&self, event: &NSEvent) {
+            let (u, v) = self.uv(event);
+            self.update(|z| z.zoom_at(1.0 + event.magnification(), u, v));
+        }
+
+        #[unsafe(method(hideMinimap))]
+        fn hide_minimap(&self) {
+            self.ivars().map.setOpacity(0.0); // fades out (implicit animation)
+            self.ivars().map_view.setOpacity(0.0);
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+            self.apply();
         }
     }
 );
@@ -144,9 +200,24 @@ pub fn create_window(
         unsafe { window.setReleasedWhenClosed(false) }; // `close_window` releases it
         window.setTitle(&NSString::from_str(&title));
         window.setBackgroundColor(Some(&NSColor::blackColor()));
-        let view = VideoView::new(mtm);
         let layer = unsafe { AVSampleBufferDisplayLayer::new() };
-        view.setLayer(Some(&layer));
+        // the view hosts a clipping layer, so a zoomed-in picture stays inside the window
+        let clip = CALayer::new();
+        clip.setMasksToBounds(true);
+        clip.addSublayer(&layer);
+        let map = CALayer::new();
+        map.setBackgroundColor(Some(&CGColor::new_srgb(0.08, 0.08, 0.08, 1.0)));
+        map.setBorderColor(Some(&CGColor::new_srgb(0.6, 0.6, 0.6, 1.0)));
+        map.setBorderWidth(1.0);
+        let map_view = CALayer::new();
+        map_view.setBorderColor(Some(&CGColor::new_srgb(0.84, 0.09, 0.12, 1.0))); // Hikvision red
+        map_view.setBorderWidth(2.0);
+        for l in [&map, &map_view] {
+            l.setOpacity(0.0);
+            clip.addSublayer(l);
+        }
+        let view = VideoView::new(mtm, layer, map, map_view);
+        view.setLayer(Some(&clip));
         view.setWantsLayer(true);
         window.setContentView(Some(&view));
         window.makeFirstResponder(Some(&view));
@@ -162,9 +233,88 @@ pub fn create_window(
     })
 }
 
+struct ViewState {
+    video: Retained<AVSampleBufferDisplayLayer>,
+    /// Minimap, shown while zooming or panning: the whole picture and the part being shown.
+    map: Retained<CALayer>,
+    map_view: Retained<CALayer>,
+    zoom: Cell<Zoom>,
+    /// Mouse position at the last drag step, as fractions of the view.
+    last: Cell<(f64, f64)>,
+}
+
 impl VideoView {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        unsafe { msg_send![Self::alloc(mtm), init] }
+    fn new(
+        mtm: MainThreadMarker,
+        video: Retained<AVSampleBufferDisplayLayer>,
+        map: Retained<CALayer>,
+        map_view: Retained<CALayer>,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ViewState {
+            video,
+            map,
+            map_view,
+            zoom: Cell::default(),
+            last: Cell::new((0.0, 0.0)),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// The mouse position as fractions of the view, top-left origin. The zoom works on the
+    /// whole view (the layer letterboxes the picture inside it).
+    fn uv(&self, event: &NSEvent) -> (f64, f64) {
+        let p = self.convertPoint_fromView(event.locationInWindow(), None);
+        let b = self.bounds().size;
+        (p.x / b.width.max(1.0), 1.0 - p.y / b.height.max(1.0))
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Zoom)) {
+        let mut z = self.ivars().zoom.get();
+        f(&mut z);
+        self.ivars().zoom.set(z);
+        self.apply();
+        // show the minimap now and hide it a moment after the last change
+        let ivars = self.ivars();
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        ivars.map.setOpacity(1.0);
+        ivars.map_view.setOpacity(1.0);
+        CATransaction::commit();
+        unsafe {
+            let _: () = msg_send![NSObject::class(), cancelPreviousPerformRequestsWithTarget: self];
+            let _: () = msg_send![self, performSelector: sel!(hideMinimap), withObject: Option::<&NSObject>::None, afterDelay: MINIMAP_SECS];
+        }
+    }
+
+    /// Sizes the video layer to the view and scales it so the zoom's centre sits in the middle.
+    fn apply(&self) {
+        let b = self.bounds().size;
+        let z = self.ivars().zoom.get();
+        let video = &self.ivars().video;
+        CATransaction::begin();
+        CATransaction::setDisableActions(true); // no implicit animation
+        video.setBounds(NSRect::new(NSPoint::new(0.0, 0.0), b));
+        video.setPosition(NSPoint::new(b.width / 2.0, b.height / 2.0));
+        // scaled around the layer's centre, then shifted (AppKit's y axis points up)
+        video.setAffineTransform(CGAffineTransform {
+            a: z.z,
+            b: 0.0,
+            c: 0.0,
+            d: z.z,
+            tx: -z.z * (z.cx - 0.5) * b.width,
+            ty: -z.z * (0.5 - z.cy) * b.height,
+        });
+        // minimap (layer y axis points up)
+        let (outer, inner) = z.minimap(b.width, b.height);
+        let frame = |r: [f64; 4]| {
+            NSRect::new(
+                NSPoint::new(r[0], b.height - r[1] - r[3]),
+                NSSize::new(r[2], r[3]),
+            )
+        };
+        self.ivars().map.setFrame(frame(outer));
+        self.ivars().map_view.setFrame(frame(inner));
+        CATransaction::commit();
     }
 }
 
@@ -228,8 +378,9 @@ pub struct Video {
 impl Video {
     pub fn new(win: WindowRef, h265: bool) -> R<Video> {
         let layer = on_main(move |_| {
-            let layer = win.window().contentView()?.layer()?;
-            Some(Layer(unsafe { Retained::cast_unchecked(layer) }))
+            let view = win.window().contentView()?;
+            let view: Retained<VideoView> = unsafe { Retained::cast_unchecked(view) };
+            Some(Layer(view.ivars().video.clone()))
         })
         .ok_or("no video layer")?;
         Ok(Video {
