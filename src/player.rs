@@ -14,6 +14,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::Win32::Foundation::{HWND, RECT};
@@ -51,6 +56,60 @@ pub struct Req {
     pub on_top: bool,
     pub login: Login,
     pub title: String,
+    /// Set when the camera plays in a grid cell instead of its own window.
+    #[cfg(windows)]
+    pub cell: Option<Arc<Cell>>,
+}
+
+/// A grid cell a camera plays into. The grid owns the window; the camera thread only draws in it.
+#[cfg(windows)]
+pub struct Cell {
+    pub hwnd: isize,
+    /// The grid wants this camera to end.
+    pub stop: AtomicBool,
+    /// Sound on; can change while playing.
+    pub audio: AtomicBool,
+    pub report: Box<dyn Fn(Report) + Send + Sync>,
+}
+
+#[cfg(windows)]
+pub enum Report {
+    /// A frame is on screen; carries the codec and stream, e.g. "H.264 · SD".
+    Playing(String),
+    /// Lost or not reached yet; trying again by itself.
+    Retrying(String),
+}
+
+impl Req {
+    #[cfg(windows)]
+    fn in_cell(&self) -> bool {
+        self.cell.is_some()
+    }
+    #[cfg(not(windows))]
+    fn in_cell(&self) -> bool {
+        false
+    }
+
+    /// The grid asked this camera to end.
+    fn stopped(&self) -> bool {
+        #[cfg(windows)]
+        return self
+            .cell
+            .as_ref()
+            .is_some_and(|c| c.stop.load(Ordering::Relaxed));
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn muted(&self) -> bool {
+        #[cfg(windows)]
+        return self
+            .cell
+            .as_ref()
+            .is_some_and(|c| !c.audio.load(Ordering::Relaxed));
+        #[cfg(not(windows))]
+        false
+    }
 }
 
 /// Appends to hikview.log in `settings::app_dir()` (or the file HIKVIEW_LOG names).
@@ -71,7 +130,7 @@ pub fn log(msg: &str) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{msg}");
+        let _ = f.write_all(format!("{msg}\n").as_bytes()); // one write: cameras log at the same time
     }
 }
 
@@ -107,6 +166,8 @@ fn com_init() {
 enum Sink {
     #[cfg(any(windows, target_os = "macos"))]
     Native(HWND, Video),
+    #[cfg(windows)]
+    Cell(Arc<Cell>, Video),
     Ffplay(Child),
 }
 
@@ -115,6 +176,8 @@ impl Sink {
         match self {
             #[cfg(any(windows, target_os = "macos"))]
             Sink::Native(h, _) => video::pump(*h),
+            #[cfg(windows)]
+            Sink::Cell(c, _) => !c.stop.load(Ordering::Relaxed),
             Sink::Ffplay(c) => matches!(c.try_wait(), Ok(None)),
         }
     }
@@ -123,6 +186,8 @@ impl Sink {
         match self {
             #[cfg(any(windows, target_os = "macos"))]
             Sink::Native(_, v) => v.decode(data),
+            #[cfg(windows)]
+            Sink::Cell(_, v) => v.decode(data),
             Sink::Ffplay(c) => c
                 .stdin
                 .as_mut()
@@ -138,6 +203,8 @@ impl Drop for Sink {
         match self {
             #[cfg(any(windows, target_os = "macos"))]
             Sink::Native(h, _) => video::close_window(*h),
+            #[cfg(windows)]
+            Sink::Cell(..) => {} // the grid closes its own windows
             Sink::Ffplay(c) => {
                 let _ = c.kill();
             }
@@ -507,6 +574,22 @@ fn open_sink(
     fallback(h265, title, on_top, size, pos, &why)
 }
 
+/// A grid cell: Windows' decoder only, since ffplay can't draw into another window.
+#[cfg(windows)]
+fn open_cell(h265: bool, title: &str, cell: &Arc<Cell>) -> Result<Sink, String> {
+    if h265 && (settings::flag("hevc_ffplay", false) || video::find_decoder(true).is_none()) {
+        return Err(ERR_NO_HEVC.into());
+    }
+    log(&format!("{title}: decoding in a grid cell"));
+    if h265 {
+        settings::set(HEVC_DECODER_RUNNING, "1");
+    }
+    Ok(Sink::Cell(
+        cell.clone(),
+        Video::new(HWND(cell.hwnd as _), h265)?,
+    ))
+}
+
 /// macOS: the native camera window, or ffplay if macOS can't decode the stream.
 #[cfg(target_os = "macos")]
 fn open_sink(
@@ -584,7 +667,8 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
     #[cfg(windows)]
     video::mf_startup();
     let mut out: Option<(Sink, bool)> = None; // the window (or ffplay) and its codec, kept across reconnects
-    let mut rect = settings::get(&win_key(r)).and_then(|v| {
+    let saved_rect = settings::get(&win_key(r)).filter(|_| !r.in_cell());
+    let mut rect = saved_rect.and_then(|v| {
         let n: Vec<i32> = v.split(' ').filter_map(|x| x.parse().ok()).collect();
         (n.len() == 4).then(|| RECT {
             left: n[0],
@@ -607,10 +691,11 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
             Ok(()) => break Ok(()),
             Err(f) => f,
         };
-        let Some((sink, _)) = out.as_mut() else {
-            break Err(f.msg);
-        }; // never got going: just report
-        if !f.retry {
+        if r.stopped() {
+            break Ok(());
+        }
+        // never got going: just report (a grid cell keeps trying)
+        if !f.retry || out.is_none() && !r.in_cell() {
             break Err(f.msg);
         }
         if started.elapsed() > Duration::from_secs(60) {
@@ -618,13 +703,17 @@ pub fn play(r: &Req, note: &dyn Fn(String)) -> Result<(), String> {
         }
         log(&format!("{}: {}; reconnecting in {wait} s", r.title, f.msg));
         #[cfg(any(windows, target_os = "macos"))]
-        if let Sink::Native(h, _) = sink {
+        if let Some((Sink::Native(h, _), _)) = &out {
             video::set_title(*h, &format!("{} - reconnecting…", r.title));
+        }
+        #[cfg(windows)]
+        if let Some(c) = &r.cell {
+            (c.report)(Report::Retrying(f.msg));
         }
         let until = Instant::now() + Duration::from_secs(wait);
         let mut closed = false;
         while Instant::now() < until {
-            if !sink.alive() {
+            if r.stopped() || out.as_mut().is_some_and(|(sink, _)| !sink.alive()) {
                 closed = true;
                 break;
             }
@@ -749,6 +838,17 @@ fn session(
     if out.as_ref().is_some_and(|(_, c)| *c != h265) {
         *out = None; // codec changed on the device: new decoder/window
     }
+    if r.stopped() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if let (None, Some(cell)) = (&out, &r.cell) {
+        let sink = open_cell(h265, &shown, cell).map_err(|msg| Fail {
+            retry: msg != ERR_NO_HEVC,
+            msg,
+        })?;
+        *out = Some((sink, h265));
+    }
     if out.is_none() {
         let size = if r.sub { (800, 450) } else { (1280, 720) };
         *out = Some((
@@ -774,6 +874,8 @@ fn session(
         (Instant::now(), Instant::now(), Instant::now());
     let mut switched = false;
     let mut frames_sent = 0u64;
+    #[cfg(windows)]
+    let mut reported = false;
 
     let result = loop {
         if !sink.alive() {
@@ -836,10 +938,24 @@ fn session(
                     }
                     // ponytail: one flag for all cameras; another camera's crash in this window goes unnoticed
                     #[cfg(windows)]
-                    if frames_sent == 100 && h265 && matches!(sink, Sink::Native(..)) {
+                    if frames_sent == 100 && h265 && !matches!(sink, Sink::Ffplay(_)) {
                         settings::set(HEVC_DECODER_RUNNING, "0");
                     }
                     vbuf.clear();
+                    #[cfg(windows)]
+                    if let Sink::Cell(c, v) = &*sink {
+                        if let Err(e) = res {
+                            *out = None; // start over with a new decoder
+                            return Err(retry(e));
+                        }
+                        if !reported && v.frames > 0 {
+                            reported = true;
+                            let codec = if h265 { "H.265" } else { "H.264" };
+                            let stream = if r.sub { "SD" } else { "HD" };
+                            (c.report)(Report::Playing(format!("{codec} · {stream}")));
+                        }
+                        continue;
+                    }
                     if let Err(e) = res {
                         if !sink.alive() {
                             break; // the user closed ffplay between checks
@@ -858,6 +974,10 @@ fn session(
                     }
                 }
                 2 => {
+                    if r.muted() {
+                        speaker = None;
+                        continue;
+                    }
                     pcm.clear();
                     let rate = match ain.as_mut() {
                         Some(AudioIn::G711 { alaw, rate }) => {
@@ -965,7 +1085,7 @@ pub fn play_file(path: &str) -> Result<String, String> {
             "native path: {nals} NAL units fed, {} frames decoded",
             v.frames
         ),
-        Sink::Ffplay(_) => format!("ffplay fallback: {nals} NAL units fed"),
+        _ => format!("ffplay fallback: {nals} NAL units fed"),
     })
 }
 

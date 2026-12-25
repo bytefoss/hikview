@@ -4,6 +4,8 @@ mod aac;
 mod audio;
 mod depack;
 #[cfg(windows)]
+mod grid;
+#[cfg(windows)]
 mod gui;
 #[cfg(target_os = "macos")]
 #[path = "gui_mac.rs"]

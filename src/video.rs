@@ -3,9 +3,9 @@
 //! Each camera owns its window, device and decoder on its own thread.
 
 use crate::zoom::{MINIMAP_SECS, Zoom};
-use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -87,15 +87,23 @@ pub fn find_mft(
 
 // ───────────────────────────── window ─────────────────────────────
 
-// One camera window per thread, so its zoom state is per thread too.
-thread_local! {
-    static ZOOM: Cell<Zoom> = Cell::default();
+/// A video window's zoom and mouse state.
+#[derive(Clone, Copy, Default)]
+struct View {
+    zoom: Zoom,
     /// Where the picture was last drawn in the window (client pixels), to map the mouse.
-    static PICTURE: Cell<RECT> = Cell::default();
+    picture: RECT,
     /// Mouse position at the last drag step while the left button is held.
-    static DRAG: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    drag: Option<(i32, i32)>,
     /// Last zoom or pan, to show the minimap for a moment after it.
-    static CHANGED: Cell<Option<Instant>> = const { Cell::new(None) };
+    changed: Option<Instant>,
+}
+
+/// By window handle: in the grid, the thread that draws isn't the one that gets the mouse.
+static VIEWS: Mutex<BTreeMap<isize, View>> = Mutex::new(BTreeMap::new());
+
+fn with_view<T>(hwnd: HWND, f: impl FnOnce(&mut View) -> T) -> T {
+    f(VIEWS.lock().unwrap().entry(hwnd.0 as isize).or_default())
 }
 
 fn mouse_xy(lp: LPARAM) -> (i32, i32) {
@@ -106,8 +114,7 @@ fn mouse_xy(lp: LPARAM) -> (i32, i32) {
 }
 
 /// Mouse position (client pixels) as fractions of the shown picture.
-fn picture_uv((x, y): (i32, i32)) -> (f64, f64) {
-    let p = PICTURE.get();
+fn picture_uv(p: RECT, (x, y): (i32, i32)) -> (f64, f64) {
     let (w, h) = (
         (p.right - p.left).max(1) as f64,
         (p.bottom - p.top).max(1) as f64,
@@ -115,11 +122,54 @@ fn picture_uv((x, y): (i32, i32)) -> (f64, f64) {
     ((x - p.left) as f64 / w, (y - p.top) as f64 / h)
 }
 
-fn update_zoom(f: impl FnOnce(&mut Zoom)) {
-    let mut z = ZOOM.get();
-    f(&mut z);
-    ZOOM.set(z);
-    CHANGED.set(Some(Instant::now()));
+fn update_zoom(hwnd: HWND, f: impl FnOnce(&mut Zoom)) {
+    with_view(hwnd, |v| {
+        f(&mut v.zoom);
+        v.changed = Some(Instant::now());
+    });
+}
+
+/// Zooms or pans `hwnd` if the message asks for it (wheel, drag, right-click, + - 0).
+/// The grid passes on its own messages for an enlarged camera.
+pub fn zoom_msg(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    match msg {
+        WM_MOUSEWHEEL => {
+            let notches = (wp.0 >> 16) as i16 as f64 / 120.0;
+            let (x, y) = mouse_xy(lp); // screen coordinates
+            let mut pt = POINT { x, y };
+            let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) };
+            let (u, v) = picture_uv(with_view(hwnd, |v| v.picture), (pt.x, pt.y));
+            update_zoom(hwnd, |z| z.zoom_at(1.25f64.powf(notches), u, v));
+        }
+        WM_LBUTTONDOWN => {
+            with_view(hwnd, |v| v.drag = Some(mouse_xy(lp)));
+            unsafe { SetCapture(hwnd) };
+        }
+        WM_MOUSEMOVE => {
+            let view = with_view(hwnd, |v| *v);
+            if let Some(from) = view.drag {
+                let to = mouse_xy(lp);
+                let (u0, v0) = picture_uv(view.picture, from);
+                let (u, v) = picture_uv(view.picture, to);
+                update_zoom(hwnd, |z| z.pan(u - u0, v - v0));
+                with_view(hwnd, |v| v.drag = Some(to));
+            }
+        }
+        WM_LBUTTONUP => {
+            let _ = unsafe { ReleaseCapture() };
+        }
+        WM_CAPTURECHANGED => with_view(hwnd, |v| v.drag = None),
+        WM_RBUTTONUP => update_zoom(hwnd, |z| *z = Zoom::default()),
+        // + / - zoom around the middle, 0 shows the whole picture
+        WM_KEYDOWN => match wp.0 {
+            0xBB | 0x6B => update_zoom(hwnd, |z| z.zoom_at(1.25, 0.5, 0.5)),
+            0xBD | 0x6D => update_zoom(hwnd, |z| z.zoom_at(0.8, 0.5, 0.5)),
+            0x30 | 0x60 => update_zoom(hwnd, |z| *z = Zoom::default()),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -142,88 +192,52 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
-            WM_MOUSEWHEEL => {
-                let notches = (wp.0 >> 16) as i16 as f64 / 120.0;
-                let (x, y) = mouse_xy(lp); // screen coordinates
-                let mut pt = POINT { x, y };
-                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                let (u, v) = picture_uv((pt.x, pt.y));
-                update_zoom(|z| z.zoom_at(1.25f64.powf(notches), u, v));
-                LRESULT(0)
+            // a grid cell: the grid window handles the mouse
+            WM_NCHITTEST if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD.0 != 0 => {
+                LRESULT(HTTRANSPARENT as isize)
             }
-            WM_LBUTTONDOWN => {
-                DRAG.set(Some(mouse_xy(lp)));
-                SetCapture(hwnd);
-                LRESULT(0)
+            WM_NCDESTROY => {
+                VIEWS.lock().unwrap().remove(&(hwnd.0 as isize));
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_MOUSEMOVE => {
-                if let Some((x0, y0)) = DRAG.get() {
-                    let (x, y) = mouse_xy(lp);
-                    let (u0, v0) = picture_uv((x0, y0));
-                    let (u, v) = picture_uv((x, y));
-                    update_zoom(|z| z.pan(u - u0, v - v0));
-                    DRAG.set(Some((x, y)));
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
-                LRESULT(0)
-            }
-            WM_CAPTURECHANGED => {
-                DRAG.set(None);
-                LRESULT(0)
-            }
-            WM_RBUTTONUP => {
-                update_zoom(|z| *z = Zoom::default());
-                LRESULT(0)
-            }
-            // + / - zoom around the middle, 0 shows the whole picture
-            WM_KEYDOWN if matches!(wp.0, 0xBB | 0x6B) => {
-                update_zoom(|z| z.zoom_at(1.25, 0.5, 0.5));
-                LRESULT(0)
-            }
-            WM_KEYDOWN if matches!(wp.0, 0xBD | 0x6D) => {
-                update_zoom(|z| z.zoom_at(0.8, 0.5, 0.5));
-                LRESULT(0)
-            }
-            WM_KEYDOWN if matches!(wp.0, 0x30 | 0x60) => {
-                update_zoom(|z| *z = Zoom::default());
-                LRESULT(0)
-            }
+            _ if zoom_msg(hwnd, msg, wp, lp) => LRESULT(0),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 }
 
-/// Creates a video window on the calling thread (which must then call `pump`).
-/// `pos` is a remembered outer window rect; it is used only if it is still on a monitor.
-pub fn create_window(
-    title: &str,
-    width: i32,
-    height: i32,
-    topmost: bool,
-    pos: Option<RECT>,
-) -> R<HWND> {
-    static REG: Once = Once::new();
-    ZOOM.set(Zoom::default());
-    CHANGED.set(None);
+/// Registers a window class with HikView's icon and a black background.
+pub fn register_class(name: PCWSTR, proc: WNDPROC) -> R<HINSTANCE> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None).map_err(e("GetModuleHandle"))?.into();
-        REG.call_once(|| {
-            let wc = WNDCLASSEXW {
-                cbSize: size_of::<WNDCLASSEXW>() as u32,
-                style: CS_DBLCLKS,
-                lpfnWndProc: Some(wndproc),
-                hInstance: inst,
-                hIcon: LoadIconW(Some(inst), PCWSTR(1 as _)).unwrap_or_default(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-                lpszClassName: w!("HikViewVideo"),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-        });
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: proc,
+            hInstance: inst,
+            hIcon: LoadIconW(Some(inst), PCWSTR(1 as _)).unwrap_or_default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: name,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc); // fails harmlessly when it is already registered
+        Ok(inst)
+    }
+}
+
+/// Creates a top-level window of a class from `register_class`, `width` x `height` inside.
+/// `pos` is a remembered outer window rect; it is used only if it is still on a monitor.
+pub fn create_top_window(
+    class: PCWSTR,
+    inst: HINSTANCE,
+    title: &str,
+    (width, height): (i32, i32),
+    topmost: bool,
+    pos: Option<RECT>,
+    style: WINDOW_STYLE,
+) -> R<HWND> {
+    unsafe {
         let mut rc = RECT {
             left: 0,
             top: 0,
@@ -249,14 +263,59 @@ pub fn create_window(
         };
         CreateWindowExW(
             ex,
-            w!("HikViewVideo"),
+            class,
             &HSTRING::from(title),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | style,
             x,
             y,
             rc.right - rc.left,
             rc.bottom - rc.top,
             None,
+            None,
+            Some(inst),
+            None,
+        )
+        .map_err(e("CreateWindow"))
+    }
+}
+
+/// Creates a video window on the calling thread (which must then call `pump`).
+pub fn create_window(
+    title: &str,
+    width: i32,
+    height: i32,
+    topmost: bool,
+    pos: Option<RECT>,
+) -> R<HWND> {
+    let class = w!("HikViewVideo");
+    let inst = register_class(class, Some(wndproc))?;
+    create_top_window(
+        class,
+        inst,
+        title,
+        (width, height),
+        topmost,
+        pos,
+        WS_VISIBLE,
+    )
+}
+
+/// Creates a hidden video window inside `parent`, on the parent's thread. A camera thread draws
+/// into it; the mouse goes through it to `parent`.
+pub fn create_child(parent: HWND) -> R<HWND> {
+    let class = w!("HikViewVideo");
+    let inst = register_class(class, Some(wndproc))?;
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
             None,
             Some(inst),
             None,
@@ -557,6 +616,13 @@ impl Video {
             if cw == 0 || ch == 0 {
                 return Ok(()); // minimized
             }
+            // a cell behind an enlarged camera or in a minimized grid; its first frame is drawn so
+            // the grid can show it
+            let is_hidden = !IsWindowVisible(self.hwnd).as_bool()
+                || IsIconic(GetAncestor(self.hwnd, GA_ROOT)).as_bool();
+            if self.frames > 0 && is_hidden {
+                return Ok(());
+            }
             if (cw, ch) != self.client {
                 self.out_view = None;
                 self.rtv = None;
@@ -684,9 +750,12 @@ impl Video {
                 right: (cw as i32 - dw) / 2 + dw,
                 bottom: (ch as i32 - dh) / 2 + dh,
             };
-            PICTURE.set(dst);
+            let shown = with_view(self.hwnd, |v| {
+                v.picture = dst;
+                *v
+            });
             // digital zoom: draw only the visible part of the frame into the same box
-            let (x0, y0, w) = ZOOM.get().view();
+            let (x0, y0, w) = shown.zoom.view();
             let src = RECT {
                 left: self.crop.left + (x0 * sw as f64) as i32,
                 top: self.crop.top + (y0 * sh as f64) as i32,
@@ -716,11 +785,11 @@ impl Video {
                 .VideoProcessorBlt(vp, self.out_view.as_ref().unwrap(), 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             r.map_err(e("draw"))?;
-            if CHANGED
-                .get()
+            if shown
+                .changed
                 .is_some_and(|t| t.elapsed().as_secs_f64() < MINIMAP_SECS)
             {
-                self.draw_minimap(dst)?;
+                self.draw_minimap(shown.zoom, dst)?;
             }
             // 0 = don't wait for vsync: after a stall, queued frames catch up at once
             self.swap
@@ -734,7 +803,7 @@ impl Video {
 
     /// Draws the minimap over the picture `pic`: a dark box for the whole picture with a red
     /// outline around the part being shown.
-    fn draw_minimap(&mut self, pic: RECT) -> R<()> {
+    fn draw_minimap(&mut self, zoom: Zoom, pic: RECT) -> R<()> {
         unsafe {
             if self.rtv.is_none() {
                 let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(e("back buffer"))?;
@@ -746,7 +815,7 @@ impl Video {
             }
             let rtv = self.rtv.as_ref().unwrap();
             let (pw, ph) = ((pic.right - pic.left) as f64, (pic.bottom - pic.top) as f64);
-            let (outer, inner) = ZOOM.get().minimap(pw, ph);
+            let (outer, inner) = zoom.minimap(pw, ph);
             let px = |b: [f64; 4]| RECT {
                 left: pic.left + b[0].round() as i32,
                 top: pic.top + b[1].round() as i32,

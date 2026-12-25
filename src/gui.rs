@@ -1,5 +1,6 @@
 //! Main window: scan -> devices -> Connect (login) -> cameras -> Play / Play with audio.
 
+use crate::grid;
 use crate::net::{self, Camera, Device, Login};
 use crate::player::{self, Req};
 use crate::settings;
@@ -98,8 +99,13 @@ pub struct App {
     connect_btn: nwg::Button,
 
     #[nwg_control(text: "Cameras")]
-    #[nwg_layout_item(layout: grid, row: 5, col: 0, col_span: 4)]
+    #[nwg_layout_item(layout: grid, row: 5, col: 0, col_span: 3)]
     cam_label: nwg::Label,
+
+    #[nwg_control(text: "Camera grid")]
+    #[nwg_layout_item(layout: grid, row: 5, col: 3)]
+    #[nwg_events(OnButtonClick: [App::open_grid])]
+    grid_btn: nwg::Button,
 
     #[nwg_control(list_style: nwg::ListViewStyle::Detailed,
         ex_flags: nwg::ListViewExFlags::GRID | nwg::ListViewExFlags::FULL_ROW_SELECT)]
@@ -530,6 +536,9 @@ impl App {
                             *self.cams.borrow_mut() = cams;
                             settings::set("last_ip", &ip);
                             *self.session.borrow_mut() = Some((ip, login));
+                            if let Some(s) = self.grid_source() {
+                                grid::add_source(s);
+                            }
                         }
                         Err(e) => {
                             self.set_status(&e);
@@ -612,6 +621,29 @@ impl App {
         }
     }
 
+    /// The connected device, for the grid.
+    fn grid_source(&self) -> Option<grid::Source> {
+        let (ip, login) = self.session.borrow().clone()?;
+        Some(grid::Source {
+            port: self.port_for(&ip),
+            ip,
+            login,
+            cams: self.cams.borrow().clone(),
+        })
+    }
+
+    fn open_grid(&self) {
+        let source = self.grid_source();
+        let ips = store::ips().into_iter();
+        let saved: Vec<_> = ips.map(|ip| (ip.clone(), self.port_for(&ip))).collect();
+        if source.is_none() && saved.is_empty() {
+            self.set_status("Connect to a device first.");
+            return;
+        }
+        let on_top = self.on_top.check_state() == nwg::CheckBoxState::Checked;
+        grid::open(source, saved, on_top);
+    }
+
     fn play_video(&self) {
         self.play(false, false)
     }
@@ -647,6 +679,7 @@ impl App {
             audio,
             on_top: self.on_top.check_state() == nwg::CheckBoxState::Checked,
             login,
+            cell: None,
         };
         self.start(r, switch);
     }

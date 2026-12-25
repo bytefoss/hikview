@@ -113,6 +113,16 @@ fn lines() -> Vec<String> {
         .collect()
 }
 
+/// Addresses of the devices with a saved login.
+#[cfg(windows)]
+pub fn ips() -> Vec<String> {
+    lines()
+        .iter()
+        .filter_map(|l| l.split('\t').next())
+        .map(String::from)
+        .collect()
+}
+
 /// The saved login for `ip`, if any.
 pub fn load(ip: &str) -> Option<Login> {
     lines().iter().find_map(|l| {

@@ -27,6 +27,10 @@ on the GPU (on Windows, a 1080p stream costs about 2% of one CPU core).
 - **Lists cameras** through ISAPI, with signal / online status.
 - **Plays live** over RTSP (TCP): one window per camera, main or sub stream, optional always-on-top.
   Double-click toggles maximize, and Esc closes the window.
+- **Camera grid** (Windows): several cameras in one window, from one or more devices, in six
+  layouts: 1, 4, 9 or 16 equal cells, 1 large + 5 small, or 1 large + 7 small. Double-click a
+  camera to enlarge it in HD. Cells play the sub stream to stay light, and a minimized grid draws
+  nothing. H.265 cells need HEVC Video Extensions; ffplay can't play in a cell.
 - **Digital zoom** (Windows and macOS): the mouse wheel (or a trackpad pinch on a Mac) zooms in
   up to 8× around the cursor, dragging pans, and right-click or `0` shows the whole picture again
   (`+` / `-` zoom too). While you zoom or pan, a minimap in the top-right corner shows which part
@@ -111,6 +115,12 @@ lightest, extension-free playback.
    plus the **verification code** if stream encryption is on. The code is the 6 capital letters
    on the device label.
 3. Select a camera and click **Play** or **Play with audio** (double-click plays without audio).
+4. On Windows, **Camera grid** opens all cameras in one window, and remembers how you set it up:
+   - **Right-click** a cell to choose its camera, play its audio or clear it.
+   - **Drag** a camera onto another cell to swap them.
+   - **Double-click** a camera to enlarge it; double-click again or press Esc to go back.
+   - **Layout** and **Cameras** in the menu bar change the layout, and fill or clear all cells.
+   - Cameras from other devices appear in the list if their logins are saved.
 
 When something fails, details are written to `hikview.log` in the app data folder.
 
@@ -171,6 +181,7 @@ files and attaches them to a draft release (`release.yml`); write the notes and 
 | `src/player.rs` | One camera session; ffplay (fallback on Windows and macOS, the player on Linux); update check |
 | `src/store.rs` | Saved logins: DPAPI on Windows, the OS keychain on macOS/Linux |
 | `src/gui.rs` | The Windows window (native-windows-gui) |
+| `src/grid.rs` | The Windows camera grid: layouts, cells and their menus |
 | `src/gui_mac.rs` | The macOS window (AppKit, through objc2) |
 | `src/gui_gtk.rs` | The Linux window (GTK4) |
 

@@ -1,6 +1,10 @@
 //! Small `key=value` settings file: settings.txt in `app_dir()` (no secrets here; logins live in store.rs).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Cameras play on their own threads: without this, one could read a half-written file.
+static LOCK: Mutex<()> = Mutex::new(());
 
 /// Where HikView keeps its files: %APPDATA%\HikView on Windows,
 /// ~/Library/Application Support/HikView on macOS, $XDG_CONFIG_HOME/hikview (~/.config/hikview) on Linux.
@@ -33,11 +37,13 @@ fn all() -> Vec<(String, String)> {
 }
 
 pub fn get(key: &str) -> Option<String> {
+    let _guard = LOCK.lock();
     all().into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 pub fn set(key: &str, value: &str) {
     let Some(p) = path() else { return };
+    let _guard = LOCK.lock();
     let mut kv: Vec<_> = all().into_iter().filter(|(k, _)| k != key).collect();
     kv.push((key.into(), value.replace(['\r', '\n'], " ")));
     let _ = std::fs::create_dir_all(p.parent().unwrap());
